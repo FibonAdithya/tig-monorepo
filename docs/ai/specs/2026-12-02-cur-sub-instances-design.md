@@ -1,6 +1,6 @@
 # CUR decomposition as a standard challenge, with per-sub-instance fuel caps
 
-Status: approved by owner, 2026-12-02. Challenge ID c009. Branch `cur-challenge` (local, from `upstream/blank_slate` @ `8732c632`).
+Status: approved by owner, 2026-12-02; revised the same day after review (signature start values, solver seed via `rng.gen()`, command-line exposure stated, library fuel facts). Challenge ID c009. Branch `cur-challenge` (local, from `upstream/blank_slate` @ `8732c632`).
 Source of the CUR work being ported: `upstream/cur-testbed` @ `79e6f067` (worktree
 `~/TIG/tig-worktrees/cur-testbed`).
 
@@ -42,6 +42,9 @@ Non-goals
   (T4 against the testbed's L40 report).
 - Final calibration of CUR's fuel weights and track constants. This design delivers a placeholder
   weight and the measurement to replace it (section 7).
+- Metering cuSOLVER, or charging cuBLAS calls other than `Sgemm` by size. Both are left as they are
+  (owner decision, 2026-12-02). Fuel therefore does not limit that work (section 3). Section 7 measures
+  how much of CUR's GPU time falls outside the meter, so the gap is known when it is revisited.
 
 Anti-goals (failure even if it works)
 - **Any change to the output of an existing challenge.** c001–c008 must produce byte-identical
@@ -69,6 +72,11 @@ Anti-goals (failure even if it works)
 | Building and running `.so` algorithms needs the `ghcr.io/tig-foundation/tig-monorepo/<challenge>/dev` image (custom LLVM at `/opt/llvm`) | `Dockerfile.dev:37-47` |
 | Test box: `tig-gpu` = EC2 `g4dn.2xlarge`, Tesla T4 16 GB (sm_75), driver 620.70.06 (CUDA 13.5), docker with the NVIDIA runtime, data-root on the `/data` instance store (wiped on instance stop). The laptop has docker but no GPU. `cur-testbed`'s numbers come from L40 runs through C3 (`.c3`), so T4 timings will not match them | `ssh tig-gpu 'nvidia-smi; docker info'` on 2026-12-02 |
 | Every CUR sub-instance carries the nonce generation seed (`seed: *seed`), and `sample_design_metadata` is `pub` and returns the planted `singular_indices`, `right_pairing` and `singular_values`. With the public generator, an algorithm can rebuild the exact SVD of A | cur-testbed `tig-challenges/src/cur_decomposition/mod.rs:150-161, 267, 821` |
+| GPU library fuel: `cublasSgemm_v2` charges `m·n·k` (×5). The other 723 cuBLAS entry points charge a flat 5 per call. cuSOLVER (`geqrf`, `orgqr`, `gesvd`, …) charges nothing | cudarc `b3fccf5`: `grep -rhn "add_fuel_used(" src \| sort \| uniq -c`; `grep -rn fuel src/cusolver` → 0 hits |
+| The GPU out-of-fuel error is raised only when an instrumented kernel exits. Library calls alone never raise it. Challenge `.cu` kernels are not instrumented (`kernels_to_ignore`), so challenge kernels and helpers cost no GPU fuel | `tig-binary/scripts/build_ptx:222-230, 279-281` |
+| CPU and GPU runtime signatures are both `initial value XOR block hashes`, so equal initial values cancel when the two are XORed | LLVM `FuelRTSig.cpp:783, 1004`; `build_ptx` `atom.global.xor` |
+| `runtime_signature` is written into the Merkle leaf (`OutputMetaData`), but nothing re-runs a nonce and compares it. `method_verification.py` compares only quality. No hits in local copies of tig-backend (2026-10-26), tig-arbitration (2026-10-26) or tig-reporting (2026-07-08) | `tig-protocol/src/contracts/benchmarks.rs:364-368`; `method_verification.py` |
+| The other challenges stopped passing the nonce seed to solvers in `2703c9af` ("Obfuscate seeds"): they set `seed: rng.gen()` from the generator's RNG. Every challenge still passes settings, `rand_hash` and nonce to `tig-runtime` on the command line, and `calc_seed` is public, so a solver can always recompute the nonce seed. Code review is the defence against that | `git show 2703c9af`; `tig-runtime/src/main.rs` |
 | **CUR is c009 (owner decision, 2026-12-02).** The ID is also defined on the older upstream branches `c009_influence_maximisation` and `c009_zk_optimization`, and `c008_cur_decomposition` exists. Those branches do not change this decision | `git show upstream/<branch>:tig-challenges/Cargo.toml` |
 
 ## 4. Approaches considered
@@ -134,17 +142,26 @@ parts are:
 - weights ≥ 1.
 
 **CUR's `Challenge.seed` must not be the generation seed** (my call; see the leak in section 3).
-- Each sub-instance's `seed` is derived one-way from the nonce seed and the sub-instance index, for
-  example `sha256(nonce_seed ‖ "cur-solver" ‖ i)`, so it cannot be fed back into the generator.
-- The sub-instances get distinct seeds, so their RNG streams differ.
-- No sub-instance index is exposed to algorithms. True-rank strata are ordered by index, so the index
-  would leak the approximate true rank.
+- Follow the other challenges (`2703c9af`): after `sample_design_metadata` has sampled all eight
+  sub-instances, it draws eight more values `solver_seed_i = rng.gen::<[u8; 32]>()` from the same
+  generator RNG, in index order, and stores them in the metadata. Sub-instance i gets
+  `seed = solver_seed_i`. The draws come after all other sampling, so the planted matrices are
+  unchanged from cur-testbed. Every caller samples metadata for all eight, so a child that generates
+  only sub-instance i gets the same seed as the verifier.
+- The solver seed is RNG output, so it cannot be turned back into the nonce seed, and the eight seeds
+  differ, so the sub-instances' RNG streams differ.
+- The sub-instance index is not in `Challenge`. It is still readable from the child's command line
+  (`--sub-instance i`), and settings, `rand_hash` and nonce are on the command line in every challenge
+  (section 3). An algorithm that reads its own arguments can recompute the nonce seed, rerun the
+  generator, and learn the index and the planted SVD. This design does not try to close that route;
+  moving only the index off the command line would not help while the seed stays recoverable.
+  Code review is the defence, as for the other challenges.
 - Test algorithms that need to target one sub-instance select it by `target_k`, passed as a
   hyperparameter.
 
 `sample_design_metadata`, `DesignSubInstanceMetadata` and the generation internals become
-`conditional_pub!` as defence in depth. The seed derivation is the actual fix, because the generator
-source is public.
+`conditional_pub!` or private as defence in depth. The seed change stops solvers from receiving the
+generation seed by accident; it does not stop a solver that sets out to recover it.
 
 The runtime and verifier get a new dispatch arm, for example `dispatch_challenge!(c009, gpu, sub_instances)`.
 The c009-specific branches on `cur-testbed` (`tig-runtime/src/main.rs:350-514`, `tig-verifier` c009
@@ -188,13 +205,16 @@ arm) are not ported. They are replaced by this generic arm.
 
 ### 5.4 Runtime: child process (`--sub-instance i`)
 
-1. Load the library. Set `__fuel_remaining = cap_i` and `__runtime_signature = s_i`, where
-   `s_i = u64(seed[8..16]) ^ i`. `s_i` is also the "initial sub-instance signature" used in 5.3.
+1. Load the library. Set `__fuel_remaining = cap_i` and `__runtime_signature = c_i`, where
+   `c_i = u64(seed[0..8]) ^ i` and `g_i = u64(seed[8..16]) ^ i` (big-endian, as in the single path).
+   CPU and GPU start from different values, as in the single path, so they do not cancel when XORed
+   (section 3). `s_i = c_i ^ g_i` is the "initial sub-instance signature" used in 5.3: the value a
+   record would carry if no instrumented code had run.
 2. GPU: replace the PTX immediate with `cap_i × 20`. Load the module, generate
    `generate_sub_instances(seed, track, &[i])` on the **unmetered default stream**, synchronise, then
    reset `__cudarc_fuel_used` to 0. Copy the existing reset from `cur-testbed`
    `tig-runtime/src/main.rs:401-424`; generation is not charged to the innovator. Then launch
-   `initialize_kernel(s_i)` on the `fuel_check_stream`.
+   `initialize_kernel(g_i)` on the `fuel_check_stream`.
 3. `save_solution`: synchronise, run `finalize_kernel` and compute consumed fuel the way the existing
    GPU single path does.
    - **Accept** the save only if `consumed ≤ cap_i`. Then write the record (solution, consumed, signature)
@@ -314,6 +334,10 @@ instruction-based and are what the weight calibration uses:
   `sketchy`. The estimate of 0.3–0.5 s per child is unverified.
 - **Fuel per sub-instance:** for `sketchy` and `simple_rand`, across ≥5 seeds per track, against k, m
   and n. Then propose a weight formula to replace `w_i = target_k_i`, and a `max_fuel_budget`.
+- **Unmetered work:** for the same runs, split each sub-instance's fuel into CPU and GPU, and its GPU
+  time into metered calls (instrumented algorithm kernels, `Sgemm`) and calls that charge no
+  size-dependent fuel (cuSOLVER, other cuBLAS, challenge helpers such as `evaluate_fast_fnorm`).
+  This shows how far fuel caps actually limit CUR solvers while the libraries stay unmetered.
 - **Bundle size and minimum quality:** a proposal for `num_nonces_per_bundle` and `min_active_quality`
   for each track, based on measured quality distributions.
 

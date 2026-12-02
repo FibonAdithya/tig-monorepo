@@ -24,6 +24,11 @@ LLVM toolchain inside the dev image, Python 3 for the acceptance and regression 
 **Spec:** `docs/ai/specs/2026-12-02-cur-sub-instances-design.md` (approved 2026-12-02, commit `17709563`).
 Read it before starting. Section numbers below (§N) refer to it.
 
+**Revised 2026-12-02 after review:** CPU and GPU signatures start from different seed halves;
+solver seeds come from the generator RNG (no blake3); `split_fuel` below-N test checks the exact
+caps; Task 6 states what `gpu_overlimit_save_rejected` does not cover; Task 8 measures unmetered GPU
+work. The audit marker on the earlier version no longer applies; re-run `audit-plan` before dispatch.
+
 ## Global Constraints
 
 - Challenge ID **c009**, name `cur_decomposition`. Branch `cur-challenge` (local). **Never push.** The
@@ -38,9 +43,13 @@ Read it before starting. Section numbers below (§N) refer to it.
 - **Fuel caps:** `cap_i = floor(budget * w_i / Σw)` computed in `u128`, with the remainder added to
   the last cap, so `Σ cap_i == budget`. Weights must be ≥ 1, and an empty weight list is an error.
 - **Signatures and fuel:**
-  - Child `i` sets CPU `__runtime_signature = s_i` and launches `initialize_kernel(s_i)`, where
-    `s_i = u64::from_be_bytes(seed[8..16]) ^ (i as u64)`.
-  - The record's signature is `gpu_sig ^ cpu_sig`.
+  - Child `i` sets CPU `__runtime_signature = c_i` and launches `initialize_kernel(g_i)`, where
+    `c_i = u64::from_be_bytes(seed[0..8]) ^ (i as u64)` and
+    `g_i = u64::from_be_bytes(seed[8..16]) ^ (i as u64)`. CPU and GPU start from different values,
+    as in the single path; both signatures are `initial XOR block hashes`, so equal starting values
+    would cancel.
+  - The record's signature is `gpu_sig ^ cpu_sig`. With no instrumented work it equals
+    `s_i = c_i ^ g_i`.
   - The combined signature is `u64::from_be_bytes(seed[0..8]) ^ XOR_i sig_i`.
   - The combined fuel is `Σ_i min(fuel_i, cap_i + 1)`.
 - **Timeouts:**
@@ -48,9 +57,13 @@ Read it before starting. Section numbers below (§N) refer to it.
     `sig = s_i` if there is none. Fuel is `cap_i + 1`.
   - Exit 0 requires a record with `complete = true`.
   - Anything else fails the nonce: the parent exits 84 and writes no output file.
-- **Solver seed:** `blake3(nonce_seed ‖ b"cur-solver" ‖ (i as u64).to_le_bytes())`, 32 bytes. Add
-  `blake3 = "1.5.4"` (already in `Cargo.lock`) as an optional `tig-challenges` dependency enabled
-  by `c009`.
+- **Solver seed:** follow the other challenges (`2703c9af`, `seed: rng.gen()`). At the end of
+  `sample_design_metadata`, after all eight sub-instances are sampled, draw
+  `solver_seed = rng.gen::<[u8; 32]>()` eight times from the same `StdRng`, in index order, and store
+  each in its `DesignSubInstanceMetadata`. Drawing after everything else keeps the planted matrices
+  identical to cur-testbed. No new dependency.
+- **Fuel metering is not changed** (owner decision, 2026-12-02): cuSOLVER stays uncharged and cuBLAS
+  calls other than `Sgemm` stay at a flat 5. Do not add bans or wrappers. Task 8 measures the gap.
 - **Placeholder fuel weight:** `w_i = target_k_i`. Do not change it without the owner's approval (Task 8).
 - **Dev environment:** image `ghcr.io/tig-foundation/tig-monorepo/hypergraph/dev:0.0.8`
   (CUDA 12.6.3, cuDNN 9.5.1, TIG LLVM, nightly-2025-02-10), run with `-e CHALLENGE=cur_decomposition`
@@ -92,7 +105,7 @@ Read it before starting. Section numbers below (§N) refer to it.
 
 | File | Task | Responsibility |
 |---|---|---|
-| `tig-challenges/src/cur_decomposition/mod.rs` | 1 | `Track`, `Solution`, `Challenge`; generation (`generate_sub_instances`), weights, evaluation, `aggregate_quality`, `solver_seed` |
+| `tig-challenges/src/cur_decomposition/mod.rs` | 1 | `Track`, `Solution`, `Challenge`; generation (`generate_sub_instances`), weights, evaluation, `aggregate_quality`; solver seeds drawn in `sample_design_metadata` |
 | `tig-challenges/src/cur_decomposition/constants.rs` | 1 | `NUM_SUB_INSTANCES = 8`, `DESIGN_DELTA`, `DESIGN_SPECTRUM_A` (= `L` = 13.0), `DESIGN_SPECTRUM_PERTURBATION` = 0.15, the two strata tables, kernel launch constants |
 | `tig-challenges/src/cur_decomposition/scoring.rs` | 1 | `score_from_errors` (moved from the crate-root `cur_decomposition_scoring.rs`) |
 | `tig-challenges/src/cur_decomposition/kernels.cu` | 1 | ported unchanged from cur-testbed |
@@ -152,8 +165,7 @@ to `.git/info/exclude`.
 - Modify: `tig-challenges/src/lib.rs`, adding `#[cfg(feature = "c009")] pub mod cur_decomposition;`
   and `pub use cur_decomposition as c009;`. **No crate-root scoring module.**
 - Modify: `tig-challenges/Cargo.toml`, adding
-  `c009 = ["cudarc", "cudarc/cublas", "cudarc/cusolver", "blake3"]`, `cur_decomposition = ["c009"]`
-  and optional `blake3`.
+  `c009 = ["cudarc", "cudarc/cublas", "cudarc/cusolver"]` and `cur_decomposition = ["c009"]`.
 - Test: `#[cfg(test)] mod tests` in `mod.rs`.
 
 **Interfaces:**
@@ -171,7 +183,8 @@ to `.git/info/exclude`.
   - `conditional_pub!(fn aggregate_quality(sub_qualities: &[i32]) -> Result<i32>)`.
   - `conditional_pub!(fn Challenge::optimal_fnorm(&self) -> f32)`.
   - `pub fn Challenge::evaluate_fast_fnorm(...)` and `pub fn Challenge::fast_linking_matrix(...)`, unchanged.
-  - `pub(crate) fn solver_seed(nonce_seed: &[u8; 32], sub_index: usize) -> [u8; 32]`.
+  - `DesignSubInstanceMetadata` (private) gains `solver_seed: [u8; 32]`, filled as in Global
+    Constraints.
 
 - [ ] **Step 1: Write the CPU tests** (they fail because the module doesn't exist yet):
 
@@ -183,11 +196,19 @@ to `.git/info/exclude`.
     assert!(w.iter().all(|&x| x >= 1));
     assert_eq!(w, sample_metadata_for(&seed, &track).iter().map(|m| m.target_k as u64).collect::<Vec<_>>());
 }
-#[test] fn solver_seed_is_one_way_and_distinct() {
-    let s: Vec<_> = (0..8).map(|i| solver_seed(&seed, i)).collect();
-    assert!(s.iter().all(|x| x != &seed));                         // catches: seed passed through unchanged
-    assert_eq!(s.iter().collect::<HashSet<_>>().len(), 8);         // catches: index not mixed in
-    assert_eq!(solver_seed(&seed, 3), solver_seed(&seed, 3));      // catches: nondeterminism
+#[test] fn solver_seeds_differ_from_nonce_seed_and_each_other() {
+    // for 5 seeds x the 5 design tracks:
+    let md = sample_metadata_for(&seed, &track);
+    let s: Vec<_> = md.iter().map(|m| m.solver_seed).collect();
+    assert!(s.iter().all(|x| x != &seed));                         // catches: nonce seed stored unchanged
+    assert_eq!(s.iter().collect::<HashSet<_>>().len(), 8);         // catches: one draw reused for all eight
+    assert_eq!(s, sample_metadata_for(&seed, &track).iter().map(|m| m.solver_seed).collect::<Vec<_>>()); // catches: nondeterminism
+}
+#[test] fn solver_seed_draws_do_not_change_the_planted_design() {
+    // For seed [0; 32], track (2000,2000,T): the target_k, true_rank and the first 8 singular_indices
+    // of every sub-instance equal the values cur-testbed @ 79e6f067 produces. Hard-code them, read
+    // from a scratch run of cur-testbed's sample_design_metadata (not committed).
+    // catches: solver seeds drawn before or between the metadata draws
 }
 #[test] fn aggregate_quality_is_rounded_mean() {
     assert_eq!(aggregate_quality(&[1, 2, 2, 2, 2, 2, 2, 2]).unwrap(), 2);   // 15/8 = 1.875 -> 2
@@ -213,15 +234,15 @@ to `.git/info/exclude`.
   - `generate_sub_instances` comes from `generate_design_instance`. It samples metadata for all 8
     sub-instances (so the RNG stream is identical), builds both bases once, and runs extraction,
     scaling and GEMM only for the requested indices.
-  - Set `Challenge.seed = solver_seed(nonce_seed, i)`.
+  - Set `Challenge.seed = metadata[i].solver_seed`.
 - [ ] **Step 4: Run** the Step 2 command. Expected: all CPU tests pass.
 - [ ] **Step 5: Write the GPU tests**, marked `#[ignore]` so CPU-only runs skip them. "Seed s" means
   `[s as u8; 32]`; "every design track" means all five, and all fit a 16 GB T4.
   - `challenge_seed_is_solver_seed` (§6 test 10, on the generator itself): for seed 0 and track
     `m=2000,n=2000,poly=true`, with `cs = generate_sub_instances(&seed, &t, &[0..8])`:
-    `cs[i].seed == solver_seed(&seed, i)` and `cs[i].seed != seed` for every `i`. *Catches:*
-    `generate_sub_instances` still assigning `seed: *seed`. The CPU `solver_seed` test cannot catch
-    this.
+    `cs[i].seed == sample_metadata_for(&seed, &t)[i].solver_seed` and `cs[i].seed != seed` for every
+    `i`. *Catches:* `generate_sub_instances` still assigning `seed: *seed`. The CPU seed tests cannot
+    catch this.
   - `generate_subset_matches_full` (§6 test 7): for seeds 0–2 and each design track that fits a T4,
     and for each `i`, `generate_sub_instances(&[i])[0]` equals `generate_sub_instances(&[0..8])[i]`:
     the same `m`, `n`, `target_k`, the same `optimal_fnorm` bits, and `d_a_mat` copied to the host
@@ -234,7 +255,8 @@ to `.git/info/exclude`.
   on tig-gpu, after syncing. Expected: all pass.
 - [ ] **Step 7: Mutation check.** Make each change in turn, confirm the named test fails, then restore:
   - generate the subset with a fresh RNG draw per index → `generate_subset_matches_full`;
-  - return `nonce_seed` from `solver_seed` → `solver_seed_is_one_way_and_distinct`;
+  - store `*seed` as every `solver_seed` → `solver_seeds_differ_from_nonce_seed_and_each_other`;
+  - draw the solver seed inside the per-sub-instance loop → `solver_seed_draws_do_not_change_the_planted_design`;
   - set `seed: *nonce_seed` in `generate_sub_instances` → `challenge_seed_is_solver_seed`;
   - remove the empty-solution branch → `empty_solution_scores_zero`;
   - truncate instead of rounding in `aggregate_quality` → `aggregate_quality_is_rounded_mean`.
@@ -304,7 +326,7 @@ pub fn split_fuel(budget: u64, weights: &[u64]) -> anyhow::Result<Vec<u64>>;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SubInstanceRecord { pub solution: String /* serde_json of one Solution */, pub fuel_consumed: u64,
                                pub runtime_signature: u64, pub complete: bool }
-pub fn initial_signature(seed: &[u8; 32], sub_index: usize) -> u64;            // s_i
+pub fn initial_signatures(seed: &[u8; 32], sub_index: usize) -> (u64, u64);    // (c_i, g_i); s_i = c_i ^ g_i
 pub fn write_record_atomic(path: &Path, record: &SubInstanceRecord) -> anyhow::Result<()>;  // tmp file + rename
 pub fn read_record(path: &Path) -> anyhow::Result<Option<SubInstanceRecord>>;              // None if absent, Err if corrupt
 pub enum ChildExit { Code(i32), Signal }
@@ -328,7 +350,13 @@ pub fn child_args(spec: &ChildSpec) -> Vec<OsString>;  // positional args, then 
         assert_eq!(c.iter().map(|&x| x as u128).sum::<u128>(), b as u128);   // catches u64 overflow and lost remainder
     }
 }
-#[test] fn split_budget_below_n_gives_zero_caps() { assert_eq!(split_fuel(5, &[1; 8]).unwrap().iter().sum::<u64>(), 5); }
+#[test] fn split_budget_below_n_gives_zero_caps() { assert_eq!(split_fuel(5, &[1; 8]).unwrap(), vec![0, 0, 0, 0, 0, 0, 0, 5]); } // catches: remainder spread over several caps
+#[test] fn initial_signatures_match_single_path_halves() {
+    let seed: [u8; 32] = core::array::from_fn(|j| j as u8);
+    let (c, g) = initial_signatures(&seed, 3);
+    assert_eq!(c, u64::from_be_bytes(seed[0..8].try_into().unwrap()) ^ 3);
+    assert_eq!(g, u64::from_be_bytes(seed[8..16].try_into().unwrap()) ^ 3);  // catches: both halves the same (s_i cancels)
+}
 #[test] fn split_rejects_bad_weights() { assert!(split_fuel(10, &[]).is_err()); assert!(split_fuel(10, &[1, 0]).is_err()); }
 #[test] fn resolve_clean_exit_needs_complete_record() {
     assert_eq!(resolve_sub_instance(ChildExit::Code(0), Some(rec(true)), 100, 7, E).unwrap(), rec(true));
@@ -386,7 +414,9 @@ pub fn child_args(spec: &ChildSpec) -> Vec<OsString>;  // positional args, then 
   - drop the remainder → the `[3, 3, 4]` case;
   - treat 83 as a nonce failure → the timeout test;
   - accept an incomplete record on exit 0 → the clean-exit test;
-  - drop `--gpu` from `child_args` → `child_args_carry_gpu_and_flags`.
+  - drop `--gpu` from `child_args` → `child_args_carry_gpu_and_flags`;
+  - spread the remainder one unit per cap from the front → `split_budget_below_n_gives_zero_caps`;
+  - use `seed[8..16]` for both CPU and GPU → `initial_signatures_match_single_path_halves`.
 - [ ] **Step 6: Commit** `tig-runtime/src/sub_instances.rs` and `tig-runtime/src/main.rs`.
 
 ### Task 4: Verifier `sub_instances` arm
@@ -431,13 +461,15 @@ non-zero exit with the error.
     `jsonify`), delete the temp dir, and return `Ok`.
   - Children get `PR_SET_PDEATHSIG(SIGKILL)` through `pre_exec` (`libc`), so killing the parent kills the child.
 - [ ] **Step 2: Child** (`--sub-instance i`):
-  - Set `__fuel_remaining = cap` and `__runtime_signature = initial_signature(seed, i)`.
+  - Compute `(c_i, g_i) = initial_signatures(seed, i)`. Set `__fuel_remaining = cap` and
+    `__runtime_signature = c_i`.
   - Replace the PTX immediate with `cap.checked_mul(20)`. On `None` return an error, which exits 84;
     never wrap. Then load the module.
   - Generate `generate_sub_instances(&seed, &track, &[i], …)` on `ctx.default_stream()`, synchronise,
     and zero `__cudarc_fuel_used`. Copy the `extern "C" { static __cudarc_fuel_used: AtomicU64; }`
     block from cur-testbed `tig-runtime/src/main.rs:415-424`.
-  - Launch `initialize_kernel(initial_signature)` on `ctx.fuel_check_stream()`.
+  - Launch `initialize_kernel(g_i)` on `ctx.fuel_check_stream()`.
+  - The parent passes `c_i ^ g_i` as `initial_signature` to `resolve_sub_instance`.
   - `save_solution`: synchronise, run `finalize_kernel` as the single GPU path does, and compute
     `consumed = gpu/20 + cpu`. If `consumed <= cap`, call `write_record_atomic(.., complete: false)`;
     otherwise drop the save.
@@ -473,6 +505,11 @@ nonce 0 has none, use the lowest nonce in 1–9 that does, and use that nonce fo
 | `parent_killed_kills_child` (Review Focus 2) | start `cpu_burn` on k_j with `--fuel 10000000000000`, so the child runs for a long time. After 5 s, `os.kill(parent_pid, SIGKILL)` using the PID captured from `Popen`. Within 2 s, no `/proc/*/cmdline` contains both `tig-runtime` and `--sub-instance`. Scan `/proc` in Python; `pgrep` is not in the image. | missing `PR_SET_PDEATHSIG` (orphaned children keep burning the GPU) |
 | `concurrent_nonces_same_output` (Review Focus 3) | nonces 0 and 1 started together with the same `--output`: both are correct and the folder holds only `0.json` and `1.json` | temp-name collisions, leftovers |
 | `sketchy_end_to_end` | `sketchy`, nonce 0, default hyperparameters, `--fuel 1000000000000`: exit 0, verifier `quality:` > the `simple_rand` quality for the same nonce | broken real-algorithm path |
+
+Scope note: `gpu_overlimit_save_rejected` uses an instrumented algorithm kernel, because only an
+instrumented kernel raises the out-of-fuel error (spec §3). It does not cover solvers that only call
+cuBLAS and cuSOLVER; those never see the error, and their saves are limited only by the
+`consumed <= cap` check. That gap is by owner decision and is measured in Task 8, not tested here.
 
 - [ ] **Step 1:** Write the script with all the cases.
 - [ ] **Step 2:** Sync, build the release runtime and verifier with `--features c009` and rebuild the
@@ -539,8 +576,17 @@ as base64 PNGs. Raw JSONL goes in `docs/ai/reports/data/2026-12-cur-calibration/
 - [ ] **Step 2: Fuel per sub-instance.** Run `sketchy` and `simple_rand` with a budget large enough
   that nothing times out, ≥5 seeds per track, and record `(m, n, poly, true_rank, target_k, fuel_i)`.
   Fit candidate weights (`k`, `k²`, `k·(m+n)`, `k²·(m+n)`) and report the correlation with fuel.
+- [ ] **Step 2b: Unmetered work** (spec §7). For the same runs, record per sub-instance:
+  - CPU fuel (`cap - __fuel_remaining`) and GPU fuel (`gbl_FUELUSAGE / 20`), from an uncommitted
+    `eprintln!` patch in the child's final record write;
+  - GPU time in metered calls (instrumented algorithm kernels, `cublasSgemm_v2`) versus unmetered
+    ones (cuSOLVER, other cuBLAS, challenge kernels and helpers such as `evaluate_fast_fnorm`).
+    Use `nsys profile --trace=cuda,cublas,cusolver` if `nsys` is in the image (check with
+    `DEV "which nsys"`). Otherwise use an uncommitted patch to `sketchy` and `simple_rand` that
+    brackets their library calls with CUDA events.
+  Report the unmetered share per algorithm and track.
 - [ ] **Step 3: Write the report.** Include a claim table (§ "Measured vs estimated" in the owner's
-  CLAUDE.md), the overhead table, fuel-vs-k plots, the proposed weight formula, a proposed
+  CLAUDE.md), the overhead table, the unmetered-share table from Step 2b, fuel-vs-k plots, the proposed weight formula, a proposed
   `max_fuel_budget`, and the `challenges.c009` JSON entry for backend `test.json` (§5.9). Open the
   file and check every figure renders before committing.
 - [ ] **Step 4: Commit** the report. **Stop.** Changing `w_i = target_k_i` to the proposed formula
