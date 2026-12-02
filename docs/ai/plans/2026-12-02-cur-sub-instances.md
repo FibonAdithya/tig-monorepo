@@ -27,7 +27,9 @@ Read it before starting. Section numbers below (§N) refer to it.
 **Revised 2026-12-02 after review:** CPU and GPU signatures start from different seed halves;
 solver seeds come from the generator RNG (no blake3); `split_fuel` below-N test checks the exact
 caps; Task 6 states what `gpu_overlimit_save_rejected` does not cover; Task 8 measures unmetered GPU
-work. The audit marker on the earlier version no longer applies; re-run `audit-plan` before dispatch.
+work. Re-audited the same day: sync sends ≤100,000-character chunks (128 KiB per-argument limit),
+Task 1 GPU tests load a PTX named by `CUR_TEST_PTX`, `aggregate_quality` uses integer rounding,
+`split_fuel` covers an overflowing weight sum, child reaping handles a parent that dies before `prctl`.
 
 ## Global Constraints
 
@@ -133,12 +135,12 @@ to `.git/info/exclude`.
 **Interfaces:**
 - Produces: `sync-tig-gpu.sh`, which makes `/data/tig-monorepo` on tig-gpu match local `cur-challenge`
   HEAD; and a working container command used by every later task:
-  `ssh tig-gpu 'docker run --rm --gpus all -e CHALLENGE=cur_decomposition -v /data/tig-monorepo:/workspace -v /data/cargo-registry:/root/.cargo/registry -w /workspace ghcr.io/tig-foundation/tig-monorepo/hypergraph/dev:0.0.8 bash -lc "export PATH=/workspace/tig-binary/scripts:/workspace/scripts:\$PATH; <cmd>"'`
+  `ssh tig-gpu 'docker run --rm --gpus all -e CHALLENGE=cur_decomposition -v /data/tig-monorepo:/workspace -v /data/cargo-registry:/root/.cargo/registry -v /data/cargo-git:/root/.cargo/git -w /workspace ghcr.io/tig-foundation/tig-monorepo/hypergraph/dev:0.0.8 bash -lc "export PATH=/workspace/tig-binary/scripts:/workspace/scripts:\$PATH; <cmd>"'`
   (written `DEV <cmd>` below).
   - The container runs as root and writes root-owned files into `/data/tig-monorepo` (`target/`,
     `tig-algorithms/lib/`, `entry_point.rs`). Those break the next `git checkout -f` that
     `sync-tig-gpu.sh` runs as `ec2-user`. So every `DEV` invocation ends with
-    `; rc=$?; chown -R 1000:1000 /workspace /root/.cargo/registry; exit $rc`. `ec2-user` is uid
+    `; rc=$?; chown -R 1000:1000 /workspace /root/.cargo/registry /root/.cargo/git; exit $rc`. `ec2-user` is uid
     1000; check with `ssh tig-gpu id -u`.
   - These generated files are not gitignored: `tig-algorithms/lib/`, `export_symbols.map`,
     `output.map` and `tig-binary/src/entry_point.rs`. Add them to `.git/info/exclude` locally and on
@@ -149,9 +151,12 @@ to `.git/info/exclude`.
   Then pull `hypergraph/dev:0.0.8`, logging to `/data/pull.log`.
   Expected: `git -C /data/tig-monorepo rev-parse HEAD` = `8732c632…`, and `docker images` lists the image.
 - [ ] **Step 2:** Write `sync-tig-gpu.sh`. It runs `git bundle create` for `<remote HEAD>..cur-challenge`,
-  base64-encodes the bundle into the ssh command, decodes it on the box, compares sha256, aborts on
-  mismatch, then runs `git fetch <bundle> cur-challenge:cur-challenge && git checkout -f cur-challenge`.
-  It must refuse to send a bundle over 1.4 MB of base64 (ARG_MAX); split into several syncs if needed.
+  base64-encodes it, and sends it in chunks of at most 100,000 base64 characters, one ssh call per
+  chunk, each appending to `/data/sync.b64` on the box (the first call truncates it). Linux limits one
+  argument to 128 KiB (`MAX_ARG_STRLEN`), and the whole ssh command is one argument: measured on the
+  laptop, a 140,000-byte argument fails with "argument list too long" and 120,000 bytes works. After the
+  last chunk, decode on the box, compare its sha256 with the local bundle's, abort on mismatch, then run
+  `git fetch <bundle> cur-challenge:cur-challenge && git checkout -f cur-challenge`.
 - [ ] **Step 3:** Run the sync. Expected: remote `git rev-parse HEAD` equals local `17709563` or later,
   and the script prints matching sha256 values.
 - [ ] **Step 4:** Smoke test: `DEV "nvidia-smi -L && nvcc --version | tail -1 && cargo --version"`.
@@ -180,7 +185,9 @@ to `.git/info/exclude`.
     returns challenges in the order of `indices`. Err on an empty `indices`, an index ≥ 8, or a duplicate.
   - `conditional_pub!(fn Challenge::evaluate_solution(&self, solution: &Solution, module, stream, prop) -> Result<i32>)`:
     `round(score * QUALITY_PRECISION)`. Both index lists empty gives `Ok(0)`.
-  - `conditional_pub!(fn aggregate_quality(sub_qualities: &[i32]) -> Result<i32>)`.
+  - `conditional_pub!(fn aggregate_quality(sub_qualities: &[i32]) -> Result<i32>)`: Err unless the
+    length is 8 and every value is in `0..=QUALITY_PRECISION`; otherwise `(sum + 4) / 8` with the sum
+    in `i64` (integer round-half-up, no floats).
   - `conditional_pub!(fn Challenge::optimal_fnorm(&self) -> f32)`.
   - `pub fn Challenge::evaluate_fast_fnorm(...)` and `pub fn Challenge::fast_linking_matrix(...)`, unchanged.
   - `DesignSubInstanceMetadata` (private) gains `solver_seed: [u8; 32]`, filled as in Global
@@ -238,6 +245,12 @@ to `.git/info/exclude`.
 - [ ] **Step 4: Run** the Step 2 command. Expected: all CPU tests pass.
 - [ ] **Step 5: Write the GPU tests**, marked `#[ignore]` so CPU-only runs skip them. "Seed s" means
   `[s as u8; 32]`; "every design track" means all five, and all fit a 16 GB T4.
+  - **Kernel module:** the GPU tests load the challenge kernels from the PTX file named by the
+    environment variable `CUR_TEST_PTX`, read with
+    `std::env::var("CUR_TEST_PTX").expect("set CUR_TEST_PTX to a PTX built from cur_decomposition/kernels.cu")`,
+    so an unset variable fails the test instead of skipping it. `build_ptx` cannot be used here: it
+    requires an algorithm `.cu`, and the algorithms arrive in Task 2. cur-testbed has no GPU unit
+    tests (its smoke example takes the PTX path as an argument).
   - `challenge_seed_is_solver_seed` (§6 test 10, on the generator itself): for seed 0 and track
     `m=2000,n=2000,poly=true`, with `cs = generate_sub_instances(&seed, &t, &[0..8])`:
     `cs[i].seed == sample_metadata_for(&seed, &t)[i].solver_seed` and `cs[i].seed != seed` for every
@@ -251,8 +264,10 @@ to `.git/info/exclude`.
   - `malformed_solutions_rejected` (§6 test 9): k−1 columns, an out-of-range row, a duplicate column,
     and empty columns with non-empty rows are each `Err`.
   - `valid_solution_scores_in_range`: indices `0..k` score in `1..=1_000_000`.
-- [ ] **Step 6: Run** `DEV "cargo test -p tig-challenges --features c009 --lib -- --include-ignored"`
-  on tig-gpu, after syncing. Expected: all pass.
+- [ ] **Step 6: Build the test PTX and run.** On tig-gpu, after syncing:
+  `DEV "nvcc -ptx tig-challenges/src/cur_decomposition/kernels.cu -o target/cur_test.ptx -arch compute_70 -code sm_70 --use_fast_math -dopt=on && CUR_TEST_PTX=/workspace/target/cur_test.ptx cargo test -p tig-challenges --features c009 --lib -- --include-ignored"`.
+  The nvcc flags are the ones `build_ptx` uses, so generation matches what production PTX produces
+  (`--use_fast_math` changes float results). Expected: all pass.
 - [ ] **Step 7: Mutation check.** Make each change in turn, confirm the named test fails, then restore:
   - generate the subset with a fresh RNG draw per index → `generate_subset_matches_full`;
   - store `*seed` as every `solver_seed` → `solver_seeds_differ_from_nonce_seed_and_each_other`;
@@ -345,7 +360,8 @@ pub fn child_args(spec: &ChildSpec) -> Vec<OsString>;  // positional args, then 
 #[test] fn split_sums_to_budget_and_remainder_goes_last() {
     assert_eq!(split_fuel(10, &[1, 1, 1]).unwrap(), vec![3, 3, 4]);
     for (b, w) in [(5_000_000_000_000u64, vec![145, 250, 170, 616, 443, 165, 619, 1311]),
-                   (u64::MAX / 2, vec![u64::MAX / 4, 3, 1])] {
+                   (u64::MAX / 2, vec![u64::MAX / 4, 3, 1]),
+                   (7, vec![u64::MAX, u64::MAX])] {                      // Σw itself overflows u64
         let c = split_fuel(b, &w).unwrap();
         assert_eq!(c.iter().map(|&x| x as u128).sum::<u128>(), b as u128);   // catches u64 overflow and lost remainder
     }
@@ -411,6 +427,7 @@ pub fn child_args(spec: &ChildSpec) -> Vec<OsString>;  // positional args, then 
 - [ ] **Step 4: Run** the Step 2 command. Expected: all pass.
 - [ ] **Step 5: Mutation check.** Make each change, confirm the named test fails, restore:
   - compute `split_fuel` in `u64` → the overflow case;
+  - sum the weights in `u64` (keep the products in `u128`) → the `[u64::MAX, u64::MAX]` case;
   - drop the remainder → the `[3, 3, 4]` case;
   - treat 83 as a nonce failure → the timeout test;
   - accept an incomplete record on exit 0 → the clean-exit test;
@@ -460,6 +477,8 @@ non-zero exit with the error.
   - Otherwise `combine`, write `OutputData` exactly as the single path does (same field order, same
     `jsonify`), delete the temp dir, and return `Ok`.
   - Children get `PR_SET_PDEATHSIG(SIGKILL)` through `pre_exec` (`libc`), so killing the parent kills the child.
+    Capture `std::process::id()` before spawning; in `pre_exec`, after `prctl`, call `libc::_exit(1)`
+    if `libc::getppid()` differs from it. That covers a parent that died before `prctl` ran.
 - [ ] **Step 2: Child** (`--sub-instance i`):
   - Compute `(c_i, g_i) = initial_signatures(seed, i)`. Set `__fuel_remaining = cap` and
     `__runtime_signature = c_i`.
@@ -527,7 +546,10 @@ cuBLAS and cuSOLVER; those never see the error, and their saves are limited only
 **Files:** Create `tig-runtime/tests/regression_single_path.py`.
 
 - [ ] **Step 1: Write the script.** For each challenge in the table below:
-  - Use image `ghcr.io/tig-foundation/tig-monorepo/<name>/dev:0.0.8`.
+  - Use image `ghcr.io/tig-foundation/tig-monorepo/<name>/dev:0.0.8`. First run
+    `docker manifest inspect` on all eight and stop if any is missing. On 2026-12-02, the images for
+    hypergraph, satisfiability, vector_search and energy_arbitrage were confirmed; the other four were
+    not checked.
   - Extract the first `upstream/main:tig-algorithms/lib/<name>/*.tar.gz`, alphabetically (it contains
     `amd64/<alg>.so`, plus `ptx/<alg>.ptx` for GPU challenges).
   - Build **old** binaries from a `blank_slate` @ `8732c632` checkout at `/data/tig-monorepo-base`, and

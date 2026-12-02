@@ -279,7 +279,9 @@ Also:
 
 A `challenges.c009` entry for `config/test.json`:
 - `name: cur_decomposition`, `type: gpu`.
-- `active_tracks` keyed in `Track` serde form, for example `"m=2000,n=3000,poly=false"`. These are the
+- `active_tracks` keyed in `Track` serde form. `Track` declares `n, m, poly`, so it serializes as
+  `"n=3000,m=2000,poly=false"`; parsing accepts any key order, but use the serialized order in config
+  so string comparisons match. These are the
   five tracks from the deleted `TRACKS` constant.
 - `num_nonces_per_bundle`, `min_active_quality` and `max_fuel_budget` come from the calibration in
   section 7.
