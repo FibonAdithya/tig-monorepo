@@ -1,3 +1,7 @@
+// Algorithm builds enable hide_verification, which makes the generation and scoring items
+// private and unused there.
+#![cfg_attr(feature = "hide_verification", allow(dead_code))]
+
 use crate::QUALITY_PRECISION;
 use anyhow::{anyhow, Result};
 use core::ffi::c_int;
