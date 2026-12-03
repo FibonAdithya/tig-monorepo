@@ -15,6 +15,7 @@ Usage (on the host):
   git -C /data/tig-monorepo worktree add --detach /data/tig-monorepo-base 8732c632
   git -C /data/tig-monorepo fetch https://github.com/tig-foundation/tig-monorepo.git main:refs/regress/upstream
   regression_single_path.py all                     # build old+new, compare, write results
+  # add --expect-new-head <sha> to compare/all: aborts unless the new tree is at that commit
   regression_single_path.py build --which new --variant new-mut1 --challenges vector_search
   regression_single_path.py compare --new-variant new-mut1 --use-chosen --tag mut1
   regression_single_path.py cleanup                 # remove containers, chown trees
@@ -50,6 +51,8 @@ BIN_ROOT = "/data/regress-bin"
 ALGS = "/data/regress-algs"
 WORK = "/data/regress-work"
 RESULTS = "/data/regress-results"
+OLD_HEAD = "8732c632a3ac0f3553cc9bde0de87e51bae86a38"
+EXPECT_CUDARC = {"old": "b3fccf50", "new": "325f9f59"}  # cudarc rev prefixes in each tree's Cargo.lock
 RAND_HASH = "regress"
 NONCES = (0, 1, 2)
 MAX_TARBALLS = 3
@@ -125,6 +128,34 @@ def cleanup():
 
 # ---------------------------------------------------------------- build
 
+def git_head(tree_path):
+    r = sh(["git", "-C", tree_path, "rev-parse", "HEAD"])
+    if r.returncode != 0:
+        sys.exit("git rev-parse failed in %s: %s" % (tree_path, r.stderr))
+    return r.stdout.strip()
+
+
+def cudarc_rev(tree_path):
+    """The commit of the cudarc package in the tree's Cargo.lock (host-side read)."""
+    lines = open(os.path.join(tree_path, "Cargo.lock")).read().split("\n")
+    for i, l in enumerate(lines):
+        if l == 'name = "cudarc"':
+            for m in lines[i + 1:i + 4]:
+                if m.startswith("source = "):
+                    return m.split("#")[-1].rstrip('"')
+    return None
+
+
+def sha256_file(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def tree_dirty(tree_path):
+    r = sh(["git", "-C", tree_path, "status", "--porcelain", "--", "tig-runtime", "tig-verifier",
+            "tig-challenges", "tig-binary", "Cargo.lock", "Cargo.toml"])
+    return bool(r.stdout.strip())
+
+
 def build_one(variant, name):
     tree = tree_of(variant)
     t0 = time.time()
@@ -140,6 +171,8 @@ def build_one(variant, name):
     tree_path = OLD_TREE if tree == "old" else NEW_TREE
     for b in ("tig-runtime", "tig-verifier"):
         shutil.copy2(os.path.join(tree_path, "target", "release", b), os.path.join(dest, b))
+    json.dump({"tree": tree_path, "head": git_head(tree_path), "cudarc": cudarc_rev(tree_path),
+               "dirty": tree_dirty(tree_path)}, open(os.path.join(dest, "provenance.json"), "w"))
     log("built %s %s in %.0fs" % (variant, name, time.time() - t0))
     return True
 
@@ -260,10 +293,69 @@ def run_variant(variant, cid, name, track, needs_ptx, so, ptx, nonce, tag, fuel=
     return res
 
 
+def diff_fields(old, new):
+    d = []
+    if old["json_sha"] != new["json_sha"]:
+        d.append("json bytes")
+    if old["rt_rc"] != new["rt_rc"]:
+        d.append("runtime rc")
+    if old["vf_rc"] != new["vf_rc"]:
+        d.append("verifier rc")
+    if old["vf_stdout"] != new["vf_stdout"]:
+        d.append("verifier stdout")
+    return d
+
+
 def compare_rows(old, new):
     same = (old["rt_rc"] == new["rt_rc"] and old["json_sha"] == new["json_sha"]
             and old["vf_rc"] == new["vf_rc"] and old["vf_stdout"] == new["vf_stdout"])
     return "IDENTICAL" if same else "DIFFERENT"
+
+
+def provenance(args, names):
+    """Assert and collect build provenance for the old and new variants. Aborts on a mismatch."""
+    out = {"old_variant": args.old_variant, "new_variant": args.new_variant,
+           "old_tree_head_now": git_head(OLD_TREE), "new_tree_head_now": git_head(NEW_TREE),
+           "binaries": {}, "builds": {}}
+    if out["old_tree_head_now"] != OLD_HEAD:
+        sys.exit("PROVENANCE: old tree HEAD %s != %s" % (out["old_tree_head_now"], OLD_HEAD))
+    if args.expect_new_head and out["new_tree_head_now"] != args.expect_new_head:
+        sys.exit("PROVENANCE: new tree HEAD %s != expected %s" % (out["new_tree_head_now"], args.expect_new_head))
+    if out["new_tree_head_now"] == out["old_tree_head_now"]:
+        sys.exit("PROVENANCE: old and new trees are at the same commit")
+    for kind, variant in (("old", args.old_variant), ("new", args.new_variant)):
+        for name in names:
+            d = os.path.join(BIN_ROOT, variant, name)
+            pj = os.path.join(d, "provenance.json")
+            if not os.path.exists(pj):
+                sys.exit("PROVENANCE: %s missing (rebuild with `build`)" % pj)
+            b = json.load(open(pj))
+            out["builds"][variant + "/" + name] = b
+            want_head = OLD_HEAD if kind == "old" else out["new_tree_head_now"]
+            if b["head"] != want_head:
+                sys.exit("PROVENANCE: %s built at %s, want %s" % (variant + "/" + name, b["head"], want_head))
+            if not (b["cudarc"] or "").startswith(EXPECT_CUDARC[kind]):
+                sys.exit("PROVENANCE: %s cudarc %s, want %s*" % (variant + "/" + name, b["cudarc"], EXPECT_CUDARC[kind]))
+            for bn in ("tig-runtime", "tig-verifier"):
+                out["binaries"]["%s/%s/%s" % (variant, name, bn)] = sha256_file(os.path.join(d, bn))
+    olds = {v for k, v in out["binaries"].items() if k.startswith(args.old_variant + "/") and k.endswith("tig-runtime")}
+    news = {v for k, v in out["binaries"].items() if k.startswith(args.new_variant + "/") and k.endswith("tig-runtime")}
+    if olds & news:
+        sys.exit("PROVENANCE: an old and a new tig-runtime binary are byte-identical")
+    return out
+
+
+def print_provenance(pv):
+    print("\nPROVENANCE (asserted)")
+    print("old tree HEAD %s (expected %s)" % (pv["old_tree_head_now"], OLD_HEAD))
+    print("new tree HEAD %s" % pv["new_tree_head_now"])
+    seen = {}
+    for k, b in sorted(pv["builds"].items()):
+        seen.setdefault((b["head"], b["cudarc"], b["dirty"]), []).append(k)
+    for (h, c, d), ks in seen.items():
+        print("builds %s: head %s cudarc %s dirty-source %s" % (", ".join(ks), h[:8], c, d))
+    for k, v in sorted(pv["binaries"].items()):
+        print("sha256 %s %s" % (v, k))
 
 
 def cmd_compare(args):
@@ -275,6 +367,8 @@ def cmd_compare(args):
     chosen_path = os.path.join(WORK, "chosen.json")
     chosen = json.load(open(chosen_path)) if os.path.exists(chosen_path) else {}
     names = args.challenges or [c[1] for c in CHALLENGES]
+    prov_info = provenance(args, names)
+    print_provenance(prov_info)
     rows_out = []
     summary = {}
 
@@ -306,12 +400,16 @@ def cmd_compare(args):
                         if compare_rows(o, o2) == "DIFFERENT":
                             verdict = "NONDETERMINISTIC"
                     attempt.append({"id": cid, "name": name, "nonce": nonce, "alg": row[1], "fuel": fuel,
-                                    "old": o, "new": n, "verdict": verdict})
+                                    "old": o, "new": n, "verdict": verdict, "diff": diff_fields(o, n)})
                     log("%s %s fuel=%s nonce %d: rt %s/%s vf %s/%s %s" % (
                         cid, row[1], fuel, nonce, o["rt_rc"], n["rt_rc"], o["vf_rc"], n["vf_rc"], verdict))
                     if 137 in (o["rt_rc"], n["rt_rc"]) or verdict == "NONDETERMINISTIC":
                         break  # killed by --run-timeout, or not reproducible: tarball cannot qualify
-                ok = (any(a["old"]["rt_rc"] == 0 and a["new"]["rt_rc"] == 0 for a in attempt)
+                # All three nonces must have been compared (a kill or nondeterminism breaks the loop
+                # early), none killed, and at least one nonce exits 0 under both binaries.
+                ok = (len(attempt) == len(NONCES)
+                      and not any(137 in (a["old"]["rt_rc"], a["new"]["rt_rc"]) for a in attempt)
+                      and any(a["old"]["rt_rc"] == 0 and a["new"]["rt_rc"] == 0 for a in attempt)
                       and all(a["verdict"] != "NONDETERMINISTIC" for a in attempt))
                 rows.extend(dict(a, tarball_rank=rank, qualifies=ok) for a in attempt)
                 if ok:
@@ -332,7 +430,7 @@ def cmd_compare(args):
     json.dump(merged, open(chosen_path, "w"), indent=1)
     os.makedirs(RESULTS, exist_ok=True)
     rp = os.path.join(RESULTS, args.tag + ".json")
-    json.dump({"rows": rows_out, "qualified": summary}, open(rp, "w"), indent=1)
+    json.dump({"provenance": prov_info, "rows": rows_out, "qualified": summary}, open(rp, "w"), indent=1)
     print_table(rows_out, summary, args)
     log("results: " + rp)
     final = [r for r in rows_out if summary.get(r["name"])
@@ -357,7 +455,7 @@ def print_table(rows, summary, args):
         mark = "" if q and (r["alg"], r["fuel"]) == (q["alg"], q["fuel"]) else " (not chosen)"
         print("| %s %s | %d | %s%s | %s | %s | %s | %s | %s | %s |" % (
             r["id"], r["name"], r["nonce"], r["alg"], mark, r["fuel"] or "default", o["rt_rc"], n["rt_rc"],
-            vf(o), vf(n), r["verdict"]))
+            vf(o), vf(n), r["verdict"] + (" (" + ", ".join(r["diff"]) + ")" if r.get("diff") else "")))
     for name, q in summary.items():
         if not q:
             print("NO TARBALL QUALIFIES for " + name)
@@ -381,6 +479,7 @@ def main():
         s.add_argument("--upstream", default="refs/regress/upstream")
         s.add_argument("--old-variant", default="old")
         s.add_argument("--new-variant", default="new")
+        s.add_argument("--expect-new-head", help="abort unless the new tree's HEAD is this commit")
         s.add_argument("--use-chosen", action="store_true")
         s.add_argument("--tag", default="clean")
         s.add_argument("--fuel-tiers", default="default,100000000000",
