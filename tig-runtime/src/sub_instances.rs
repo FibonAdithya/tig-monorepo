@@ -1,6 +1,3 @@
-// used from main.rs in Task 5
-#![allow(dead_code)]
-
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -128,6 +125,7 @@ pub fn combine(
     caps: &[u64],
     resolved: &[SubInstanceRecord],
 ) -> (String, u64, u64) {
+    debug_assert_eq!(caps.len(), resolved.len());
     let solutions: Vec<&str> = resolved.iter().map(|r| r.solution.as_str()).collect();
     let solution = format!("[{}]", solutions.join(","));
     let fuel = resolved.iter().zip(caps).fold(0u64, |acc, (r, &cap)| {
@@ -137,6 +135,34 @@ pub fn combine(
         .iter()
         .fold(be_u64(seed, 0), |acc, r| acc ^ r.runtime_signature);
     (solution, fuel, signature)
+}
+
+/// Per-nonce scratch folder for the children's record files. Created empty (any leftover from
+/// an earlier process with the same pid is removed first) and removed on drop, so it goes away
+/// on success, on `Err` and on a panic that unwinds.
+pub struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    /// `<temp_dir>/tig-runtime-<nonce>-<pid>`
+    pub fn create(nonce: u64) -> Result<Self> {
+        let path =
+            std::env::temp_dir().join(format!("tig-runtime-{}-{}", nonce, std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).with_context(|| format!("create {}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 pub struct ChildSpec<'a> {
@@ -345,6 +371,19 @@ mod tests {
         fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
         assert!(read_record(&path).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn scratch_dir_starts_empty_and_is_removed_on_drop() {
+        let nonce = 0xF00D_u64;
+        let expected =
+            std::env::temp_dir().join(format!("tig-runtime-{}-{}", nonce, std::process::id()));
+        fs::create_dir_all(&expected).unwrap();
+        fs::write(expected.join("sub0.json"), b"stale").unwrap();
+        let dir = ScratchDir::create(nonce).unwrap();
+        assert_eq!(dir.path(), expected.as_path());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        drop(dir);
+        assert!(!expected.exists());
     }
     #[test]
     fn child_args_carry_gpu_and_flags() {
