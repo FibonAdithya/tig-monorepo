@@ -30,6 +30,8 @@ use constants::{
 pub use constants::NUM_SUB_INSTANCES;
 use scoring::score_from_errors;
 
+// Fields are declared n, m, poly. Parsing accepts any key order; serialization sorts the keys,
+// so a track serializes as "m=..,n=..,poly=..".
 impl_kv_string_serde! {
     Track {
         n: i32,
