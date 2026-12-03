@@ -170,6 +170,100 @@ pub fn verify_solution(
                 }
             }
         }};
+        ($c:ident, gpu, sub_instances) => {{
+            let track_id = if settings.track_id.starts_with('"') && settings.track_id.ends_with('"')
+            {
+                settings.track_id.clone()
+            } else {
+                format!(r#""{}""#, settings.track_id)
+            };
+            let track = serde_json::from_str(&track_id).map_err(|_| {
+                anyhow::anyhow!(
+                    "Failed to parse track_id '{}' as {}::Track",
+                    settings.track_id,
+                    stringify!($c)
+                )
+            })?;
+
+            if ptx_path.is_none() {
+                panic!("PTX file is required for GPU challenges.");
+            }
+
+            let num_gpus = CudaContext::device_count()?;
+            if num_gpus == 0 {
+                panic!("No CUDA devices found");
+            }
+            let gpu_device = gpu_device.unwrap_or((nonce % num_gpus as u64) as usize);
+            let ptx = Ptx::from_file(ptx_path.unwrap());
+            let ctx = CudaContext::new(gpu_device).unwrap();
+            ctx.set_blocking_synchronize()?;
+            let module = ctx.load_module(ptx).unwrap();
+            let stream = ctx.default_stream();
+            let prop = get_device_prop(gpu_device as i32).unwrap();
+
+            let solution = load_solution(&solution_path);
+            match serde_json::from_str::<Vec<$c::Solution>>(&solution) {
+                Ok(solutions) => {
+                    if solutions.len() != $c::NUM_SUB_INSTANCES {
+                        err_msg = Some(format!(
+                            "Invalid solution. Expected {} sub-instance solutions, got {}",
+                            $c::NUM_SUB_INSTANCES,
+                            solutions.len()
+                        ));
+                    } else {
+                        let indices: Vec<usize> = (0..$c::NUM_SUB_INSTANCES).collect();
+                        let challenges = $c::Challenge::generate_sub_instances(
+                            &seed,
+                            &track,
+                            &indices,
+                            module.clone(),
+                            stream.clone(),
+                            &prop,
+                        )
+                        .unwrap();
+                        let mut qualities = Vec::with_capacity(challenges.len());
+                        for (i, (challenge, solution)) in
+                            challenges.iter().zip(solutions.iter()).enumerate()
+                        {
+                            if verbose {
+                                println!("{:?}", solution);
+                            }
+                            match challenge.evaluate_solution(
+                                solution,
+                                module.clone(),
+                                stream.clone(),
+                                &prop,
+                            ) {
+                                Ok(q) => qualities.push(q),
+                                Err(e) => {
+                                    err_msg = Some(format!(
+                                        "Invalid solution (sub-instance {}): {}",
+                                        i, e
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if err_msg.is_none() {
+                            match $c::aggregate_quality(&qualities) {
+                                Ok(quality) => {
+                                    stream.synchronize()?;
+                                    ctx.synchronize()?;
+                                    println!("quality: {}", quality);
+                                }
+                                Err(e) => err_msg = Some(format!("Invalid solution: {}", e)),
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    err_msg = Some(format!(
+                        "Invalid solution. Cannot convert to Vec<{}::Solution>",
+                        stringify!($c)
+                    ))
+                }
+            }
+        }};
     }
 
     match settings.challenge_id.as_str() {
@@ -220,6 +314,12 @@ pub fn verify_solution(
             panic!("tig-verifier was not compiled with '--features c008'");
             #[cfg(feature = "c008")]
             dispatch_challenge!(c008, cpu)
+        }
+        "c009" => {
+            #[cfg(not(feature = "c009"))]
+            panic!("tig-verifier was not compiled with '--features c009'");
+            #[cfg(feature = "c009")]
+            dispatch_challenge!(c009, gpu, sub_instances)
         }
         _ => panic!("Unsupported challenge"),
     }
