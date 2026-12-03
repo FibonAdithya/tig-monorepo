@@ -17,7 +17,7 @@ use cudarc::{
     runtime::sys::cudaDeviceProp,
 };
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 pub mod constants;
 mod scoring;
@@ -228,6 +228,12 @@ fn sample_design_metadata(
 }
 
 /// Err on an empty list, an index >= NUM_SUB_INSTANCES, or a duplicate.
+fn has_duplicates(idxs: &[i32]) -> bool {
+    let mut sorted = idxs.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).any(|w| w[0] == w[1])
+}
+
 fn validate_sub_instance_indices(indices: &[usize]) -> Result<()> {
     if indices.is_empty() {
         return Err(anyhow!("at least one sub-instance index is required"));
@@ -665,12 +671,12 @@ impl Challenge {
                 ));
             }
         }
-        let unique_columns: HashSet<_> = c_idxs.iter().collect();
-        if unique_columns.len() != c_idxs.len() {
+        // Sorted copies, not a HashSet: std's RandomState makes the probe count (and so the
+        // instrumented fuel and runtime signature) differ between runs.
+        if has_duplicates(c_idxs) {
             return Err(anyhow!("Solution column indices must be distinct"));
         }
-        let unique_rows: HashSet<_> = r_idxs.iter().collect();
-        if unique_rows.len() != r_idxs.len() {
+        if has_duplicates(r_idxs) {
             return Err(anyhow!("Solution row indices must be distinct"));
         }
         Ok(())
