@@ -1,3 +1,5 @@
+mod sub_instances;
+
 use anyhow::{anyhow, Result};
 use clap::{arg, Command};
 use libloading::Library;
