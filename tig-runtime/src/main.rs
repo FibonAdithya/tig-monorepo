@@ -556,15 +556,17 @@ pub fn compute_solution(
                     }
                     let challenge = challenges.pop().unwrap();
 
+                    // cudarc's pending host-side (cuBLAS/cuDNN) fuel. cudarc exports this
+                    // atomic, but its Rust accessor is private.
+                    extern "C" {
+                        static __cudarc_fuel_used: std::sync::atomic::AtomicU64;
+                    }
+
                     gen_stream.synchronize()?;
                     // cuBLAS accumulates host-side fuel even on an unmetered stream.
                     // Discard generation's pending charge before the first checked
                     // launch transfers it into the solver's GPU fuel counter.
-                    // cudarc exports this atomic, but its Rust accessor is private.
                     unsafe {
-                        extern "C" {
-                            static __cudarc_fuel_used: std::sync::atomic::AtomicU64;
-                        }
                         __cudarc_fuel_used.store(0, std::sync::atomic::Ordering::Relaxed);
                     }
 
@@ -581,17 +583,24 @@ pub fn compute_solution(
                             .launch(cfg)?;
                     }
 
-                    // (consumed fuel, signature) so far, computed as the single GPU path does.
-                    let finalize = || -> Result<(u64, u64)> {
-                        stream.synchronize()?;
+                    // (consumed fuel, signature, GPU errorstat) so far. finalize_kernel runs on
+                    // the unmetered default stream: on the fuel_check_stream, cudarc's
+                    // post-launch check returns TIG_ERROR_OUT_OF_FUEL once gbl_ERRORSTAT is set
+                    // (only initialize_kernel clears it), which would fail the child after any
+                    // GPU overrun. The pending host-side fuel goes in as the input value, as
+                    // cudarc's perform_fuel_check does via take_fuel_used(), so it is charged once.
+                    let finalize = || -> Result<(u64, u64, u64)> {
                         ctx.synchronize()?;
 
-                        let mut fuel_usage = stream.alloc_zeros::<u64>(1)?;
-                        let mut signature = stream.alloc_zeros::<u64>(1)?;
-                        let mut error_stat = stream.alloc_zeros::<u64>(1)?;
+                        let pending_fuel = unsafe {
+                            __cudarc_fuel_used.swap(0, std::sync::atomic::Ordering::Relaxed)
+                        };
+                        let mut fuel_usage = gen_stream.memcpy_stod(&[pending_fuel])?;
+                        let mut signature = gen_stream.alloc_zeros::<u64>(1)?;
+                        let mut error_stat = gen_stream.alloc_zeros::<u64>(1)?;
                         let finalize_kernel = module.load_function("finalize_kernel")?;
                         unsafe {
-                            stream
+                            gen_stream
                                 .launch_builder(&finalize_kernel)
                                 .arg(&mut fuel_usage)
                                 .arg(&mut signature)
@@ -600,26 +609,33 @@ pub fn compute_solution(
                         }
 
                         let gpu_fuel_consumed =
-                            stream.memcpy_dtov(&fuel_usage)?[0] / gpu_fuel_scale;
+                            gen_stream.memcpy_dtov(&fuel_usage)?[0] / gpu_fuel_scale;
                         let cpu_fuel_consumed = cap.saturating_sub(unsafe {
                             std::ptr::read_volatile(fuel_remaining_ptr as *const u64)
                         });
                         let consumed = gpu_fuel_consumed.saturating_add(cpu_fuel_consumed);
 
-                        let gpu_runtime_signature = stream.memcpy_dtov(&signature)?[0];
+                        let gpu_runtime_signature = gen_stream.memcpy_dtov(&signature)?[0];
                         let cpu_runtime_signature = unsafe {
                             std::ptr::read_volatile(runtime_signature_ptr as *const u64)
                         };
-                        Ok((consumed, gpu_runtime_signature ^ cpu_runtime_signature))
+                        let errorstat = gen_stream.memcpy_dtov(&error_stat)?[0];
+                        Ok((
+                            consumed,
+                            gpu_runtime_signature ^ cpu_runtime_signature,
+                            errorstat,
+                        ))
                     };
 
                     // Last accepted solution (serde_json), for the final record.
                     let last_saved: std::cell::RefCell<Option<String>> =
                         std::cell::RefCell::new(None);
                     let save_solution_fn = |solution: &$c::Solution| -> Result<()> {
-                        let (consumed, runtime_signature) = finalize()?;
-                        // Reject saves computed past the cap (e.g. after a GPU out-of-fuel).
-                        if consumed <= cap {
+                        let (consumed, runtime_signature, errorstat) = finalize()?;
+                        // Reject saves computed past the cap or after a GPU out-of-fuel.
+                        // errorstat also catches GPU fuel in [cap*20, cap*20 + 19], which the
+                        // /20 truncation would let through.
+                        if errorstat == 0 && consumed <= cap {
                             let solution = serde_json::to_string(&solution)?;
                             sub_instances::write_record_atomic(
                                 &sub.output,
@@ -651,7 +667,12 @@ pub fn compute_solution(
                         Err(_) => eprintln!("Algorithm panicked (sub-instance {})", sub_index),
                     }
 
-                    let (consumed, runtime_signature) = finalize()?;
+                    let (consumed, runtime_signature, errorstat) = finalize()?;
+                    let fuel_consumed = if errorstat != 0 {
+                        cap.saturating_add(1)
+                    } else {
+                        consumed.min(cap.saturating_add(1))
+                    };
                     let solution = match last_saved.into_inner() {
                         Some(solution) => solution,
                         None => serde_json::to_string(&$c::Solution::new())?,
@@ -660,7 +681,7 @@ pub fn compute_solution(
                         &sub.output,
                         &sub_instances::SubInstanceRecord {
                             solution,
-                            fuel_consumed: consumed.min(cap.saturating_add(1)),
+                            fuel_consumed,
                             runtime_signature,
                             complete: true,
                         },
