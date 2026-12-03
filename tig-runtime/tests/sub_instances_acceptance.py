@@ -11,16 +11,16 @@ Calibrated values (MEASURED on tig-gpu, T4, nonce 0, track m=2000,n=2000,poly=tr
   k-list (len(c_idxs) per sub-instance, from a save_only run): [63, 87, 60, 66, 53, 262, 154, 236]
   gpu_burn_then_save, sub-instance 0 (k=63), iters=1048576: 4194963 instrumented fuel per launch,
     save_only fuel f0_0 = 173. Target cap_0 = f0_0 + 12.5 * 4194963 = 52437212, so
-    --fuel = ceil(cap_0 * sum(k) / k_0) = 816522298 -> GPU limit trips after 13 launches.
+    --fuel = ceil(cap_0 * sum(k) / k_0) -> 816522278 here (816522298 in Task 5), GPU limit trips after 13 launches.
     The script re-derives --fuel from the save_only run (same formula) and checks n >= 2.
   generation_not_charged: GEN_FUEL_MAX (threshold T) is recorded next to its definition below.
   fuel_below_n: --fuel 5 gives caps [0,0,0,0,0,1,0,4] (MEASURED).
-Known state at the commit that adds this file (MEASURED on tig-gpu, 7/11 PASS):
-  cpu_timeout_isolated, cpu_timeout_deterministic, timeout_no_save_scores_zero FAIL because
-  runtime_probe's cpu_burn loop contains no call, so the CPU fuel check (function entry) never
-  fires. With a non-inlined step function called in the loop (box-only patch) all three PASS.
-  fuel_below_n FAILS: sub-instances with cap 0 keep solution A; probable cause: the child save check
-  computes cpu fuel as cap.saturating_sub(fuel_remaining), which is 0 if fuel_remaining wrapped (UNVERIFIED).
+combined_overrun_save_rejected (probe mode cpu_gpu_overrun), MEASURED nonce 0, j=0, k_j=63:
+  calibration runs at --fuel 1e11: 20 launches alone -> fuel 83899618 (4194972.2 per launch,
+  f0=173); 10,000,000 cpu steps alone -> fuel 260001857 (26.0002 per step). With target
+  cap_j = 139832408 (GPU part = 60% of cap) and cpu_steps = 3226880 (60% of cap), --fuel
+  2177390359: GPU alone 60%, CPU alone 60%, sum 120% of cap_j. The script re-derives these.
+fuel_below_n: owner decision, each solution is empty or A; fuel == cap+1 and timed_out for all.
 """
 import base64
 import glob
@@ -287,17 +287,29 @@ def case_generation_not_charged(S, st):
     need(not bad, "fuel >= T=%d for sub-instances %s: generation was charged" % (GEN_FUEL_MAX, bad))
 
 
+def split_fuel(budget, weights):
+    """Mirror of tig-runtime sub_instances::split_fuel: floor(budget*w/sum), remainder on the last."""
+    total = sum(weights)
+    caps = [budget * w // total for w in weights]
+    caps[-1] += budget - sum(caps)
+    return caps
+
+
 def case_fuel_below_n(S, st):
     r = run_rt("runtime_probe", S.nonce, 5, None, "fuel5")
     need_ok_run(r, "--fuel 5")
+    want = split_fuel(5, S.ks)  # nonce 0: [0, 0, 0, 0, 0, 1, 0, 4]
+    got = [r.lines[i]["cap"] for i in range(NUM_SUB)]
+    need(got == want, "caps %s, want split_fuel(5, k-list) = %s" % (got, want))
     sols = load_solutions(r)
     need(len(sols) == NUM_SUB, "solution array has %d elements" % len(sols))
-    for i in range(NUM_SUB - 1):
-        need(is_empty(sols[i]), "sub-instance %d not empty" % i)
-        need(r.lines[i]["timed_out"], "sub-instance %d not timed_out: %s" % (i, r.lines[i]))
-    # Caps are floor(5 * w_i / sum w) with the remainder on the last: MEASURED [0,0,0,0,0,1,0,4],
-    # not [0,...,0,5]; only their sum is asserted.
-    need(sum(l["cap"] for l in r.lines.values()) == 5, "caps do not sum to 5: %s" % r.lines)
+    for i in range(NUM_SUB):
+        li = r.lines[i]
+        need(li["timed_out"], "sub-instance %d not timed_out: %s" % (i, li))
+        need(li["fuel"] == li["cap"] + 1, "sub-instance %d fuel %s != cap+1 (%d)" % (i, li["fuel"], li["cap"] + 1))
+        need(is_empty(sols[i]) or is_range(sols[i], S.ks[i]),
+             "sub-instance %d is neither empty nor 0..%d" % (i, S.ks[i]))
+    need_verified(r, "--fuel 5")
 
 
 def case_abort_fails_nonce(S, st):
@@ -407,11 +419,60 @@ def case_sketchy_end_to_end(S, st):
     need(q > qb, "sketchy quality %d <= simple_rand quality %d" % (q, qb))
 
 
+# combined_overrun_save_rejected: 20 GPU launches and cpu_steps derived from calibration runs
+# (values recorded in the module docstring).
+COMBINED_GPU_LAUNCHES = 20
+COMBINED_FRACTION = 0.6
+
+
+def sub_fuel(r, j):
+    need(r.rc == 0, "calibration run exit %d: %s" % (r.rc, r.stderr[-400:]))
+    f = r.lines[j]["fuel"]
+    need(f is not None, "no fuel for sub-instance %d" % j)
+    return f
+
+
+def case_combined_overrun_save_rejected(S, st):
+    j, kj = S.j, S.kj
+
+    def hp(gl, cs):
+        return {"mode": "cpu_gpu_overrun", "target_k": kj, "iters": GPU_ITERS,
+                "gpu_launches": gl, "cpu_steps": cs}
+
+    n0, m0 = COMBINED_GPU_LAUNCHES, 10_000_000
+    fg = sub_fuel(run_rt("runtime_probe", S.nonce, BIG_FUEL, hp(n0, 0), "comb-cal-gpu"), j)
+    fc = sub_fuel(run_rt("runtime_probe", S.nonce, BIG_FUEL, hp(0, m0), "comb-cal-cpu"), j)
+    f0 = S.f0
+    per_launch = (fg - f0) / n0
+    per_step = (fc - f0) / m0
+    need(per_launch > 0 and per_step > 0, "non-positive unit fuel: launch %s step %s" % (per_launch, per_step))
+    gpu_part = n0 * per_launch
+    cap = gpu_part / COMBINED_FRACTION
+    steps = int(COMBINED_FRACTION * cap / per_step)
+    fuel = math.ceil(cap * sum(S.ks) / kj)
+    print("  info: per_launch=%.1f per_step=%.4f (cal fuel gpu=%d cpu=%d, f0=%d); gpu_launches=%d cpu_steps=%d "
+          "--fuel %d target cap_j=%d" % (per_launch, per_step, fg, fc, f0, n0, steps, fuel, int(cap)))
+    r = run_rt("runtime_probe", S.nonce, fuel, hp(n0, steps), "comb-run", timeout=CPU_RUN_TIMEOUT)
+    need_ok_run(r, "cpu_gpu_overrun")
+    need("unexpected gpu out-of-fuel" not in r.stderr, "GPU limit hit (gpu part too large): %s" % r.stderr[-300:])
+    need("runtime_probe: cpu_gpu_overrun done" in r.stderr,
+         "probe did not reach 'cpu_gpu_overrun done' (CPU exit 87 fired? cpu part too large): %s" % r.stderr[-300:])
+    lj = r.lines[j]
+    need(lj["exit"] == "0" and lj["complete"] and not lj["timed_out"],
+         "sub-instance %d should be exit=0 complete timed_out=false: %s" % (j, lj))
+    need(lj["fuel"] == lj["cap"] + 1, "sub-instance %d fuel %s != cap+1 (%d)" % (j, lj["fuel"], lj["cap"] + 1))
+    sols = load_solutions(r)
+    need(is_range(sols[j], kj, 0),
+         "sub-instance %d is not solution A (0..%d); is B (1..=%d): %s" % (j, kj, kj, is_range(sols[j], kj, 1)))
+    need_verified(r, "cpu_gpu_overrun")
+
+
 CASES = [
     ("cpu_timeout_isolated", case_cpu_timeout_isolated),
     ("cpu_timeout_deterministic", case_cpu_timeout_deterministic),
     ("timeout_no_save_scores_zero", case_timeout_no_save_scores_zero),
     ("gpu_overlimit_save_rejected", case_gpu_overlimit_save_rejected),
+    ("combined_overrun_save_rejected", case_combined_overrun_save_rejected),
     ("generation_not_charged", case_generation_not_charged),
     ("fuel_below_n", case_fuel_below_n),
     ("abort_fails_nonce", case_abort_fails_nonce),
