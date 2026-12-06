@@ -227,13 +227,14 @@ fn sample_design_metadata(
     Ok(metadata)
 }
 
-/// Err on an empty list, an index >= NUM_SUB_INSTANCES, or a duplicate.
+/// True if any value occurs more than once.
 fn has_duplicates(idxs: &[i32]) -> bool {
     let mut sorted = idxs.to_vec();
     sorted.sort_unstable();
     sorted.windows(2).any(|w| w[0] == w[1])
 }
 
+/// Err on an empty list, an index >= NUM_SUB_INSTANCES, or a duplicate.
 fn validate_sub_instance_indices(indices: &[usize]) -> Result<()> {
     if indices.is_empty() {
         return Err(anyhow!("at least one sub-instance index is required"));
@@ -1171,6 +1172,8 @@ mod tests {
         assert_eq!(aggregate_quality(&[1, 2, 2, 2, 2, 2, 2, 2]).unwrap(), 2);
         assert_eq!(aggregate_quality(&[0; 8]).unwrap(), 0);
         assert_eq!(aggregate_quality(&[1_000_000; 8]).unwrap(), 1_000_000);
+        // Mean 0.5 rounds half up.
+        assert_eq!(aggregate_quality(&[0, 0, 0, 0, 1, 1, 1, 1]).unwrap(), 1);
         assert!(aggregate_quality(&[1; 7]).is_err());
         assert!(aggregate_quality(&[-1, 0, 0, 0, 0, 0, 0, 0]).is_err());
         assert!(aggregate_quality(&[1_000_001, 0, 0, 0, 0, 0, 0, 0]).is_err());
