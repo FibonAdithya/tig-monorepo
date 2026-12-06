@@ -1,0 +1,82 @@
+
+==========
+== CUDA ==
+==========
+
+CUDA Version 12.6.3
+
+Container image Copyright (c) 2016-2023, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+This container image and its contents are governed by the NVIDIA Deep Learning Container License.
+By pulling and using the container, you accept the terms and conditions of this license:
+https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license
+
+A copy of this license is made available in this container at /NGC-DL-CONTAINER-LICENSE for your convenience.
+
+   Compiling tig-runtime v0.1.0 (/workspace/tig-runtime)
+    Finished `release` profile [optimized] target(s) in 27.61s
+4df0f2830bc6e9382aec6b4143212d551a1ed1d9e76f5c21c17d4e5d0edda509  /data/t8-bin/clean/tig-runtime
+6f346a6cead8011083b46ba5bdaade19ea487db68e84734754587b9d37ea80ca  /data/t8-bin/clean/tig-verifier
+b12fe4733ddc9e669f7d8fb5a669e935212bbc9f249099750cd60766e65ab6b8  /data/t8-bin/patched/tig-runtime
+86c6f3c8fe94a17f488bf4cc8798deac4533f36064f536d0750850444eef8fc7  /data/t8-bin/patched/tig-verifier
+7a6801bbe5a21cf6e6bca55af5973c9d519b64917f93e68fccca195e02ba19b4  /data/t8-bin/lib/amd64/simple_rand.so
+a6bcc00638675eb59358a81b4ecdfc9384a21a818de25bc4f1e3167c2edf3a27  /data/t8-bin/lib/amd64/sketchy.so
+18e1faa801f4770989eda747e3d559ec41f85dff146c4bcfe02f342ba55143c5  /data/t8-bin/lib/ptx/simple_rand.ptx
+cda6942785a72ee7458b0937a3f9236c9f5b48300e79ad97288285c246bffadb  /data/t8-bin/lib/ptx/sketchy.ptx
+clean rc=0
+1df6a9fc9e7cc9baf7fade45f5a4321adf3d9a41b55ab0ed047cd8f076c52929  /data/t8-det/clean/0.json
+patched rc=0
+1df6a9fc9e7cc9baf7fade45f5a4321adf3d9a41b55ab0ed047cd8f076c52929  /data/t8-det/patched/0.json
+m=2000,n=3000,poly=false sketchy 0 rc 0 wall_s 9.893599 ['quality: 786520']
+m=2000,n=3000,poly=false simple_rand 0 rc 0 wall_s 4.105699 ['quality: 736738']
+m=4000,n=4000,poly=false sketchy 0 rc 0 wall_s 19.974692 ['quality: 795389']
+m=4000,n=4000,poly=false simple_rand 0 rc 0 wall_s 5.090975 ['quality: 769440']
+m=2000,n=2000,poly=true sketchy 0 rc 0 wall_s 6.971161 ['quality: 652202']
+m=2000,n=2000,poly=true simple_rand 0 rc 0 wall_s 3.74179 ['quality: 646250']
+m=2000,n=3000,poly=true sketchy 0 rc 0 wall_s 9.391394 ['quality: 660707']
+m=2000,n=3000,poly=true simple_rand 0 rc 0 wall_s 3.841367 ['quality: 649973']
+m=8000,n=8000,poly=true sketchy 0 rc 0 wall_s 54.298523 ['quality: 699331']
+m=8000,n=8000,poly=true simple_rand 0 rc 0 wall_s 14.90074 ['quality: 699258']
+GRID_DONE
+m=2000,n=3000,poly=false sketchy 1 rc 0 wall_s 9.139388 ['quality: 798442']
+m=2000,n=3000,poly=false simple_rand 1 rc 0 wall_s 3.741461 ['quality: 750729']
+m=2000,n=3000,poly=false sketchy 2 rc 0 wall_s 9.251949 ['quality: 796066']
+m=2000,n=3000,poly=false simple_rand 2 rc 0 wall_s 3.801962 ['quality: 748579']
+m=2000,n=3000,poly=false sketchy 3 rc 0 wall_s 8.641709 ['quality: 791213']
+m=2000,n=3000,poly=false simple_rand 3 rc 0 wall_s 3.671805 ['quality: 745486']
+m=2000,n=3000,poly=false sketchy 4 rc 0 wall_s 9.280975 ['quality: 800758']
+m=2000,n=3000,poly=false simple_rand 4 rc 0 wall_s 3.751876 ['quality: 743567']
+m=4000,n=4000,poly=false sketchy 1 rc 0 wall_s 14.8417 ['quality: 786187']
+m=4000,n=4000,poly=false simple_rand 1 rc 0 wall_s 4.982103 ['quality: 761672']
+m=4000,n=4000,poly=false sketchy 2 rc 0 wall_s 18.490462 ['quality: 785298']
+m=4000,n=4000,poly=false simple_rand 2 rc 0 wall_s 5.13117 ['quality: 762573']
+m=4000,n=4000,poly=false sketchy 3 rc 0 wall_s 23.752053 ['quality: 780697']
+m=4000,n=4000,poly=false simple_rand 3 rc 0 wall_s 5.251494 ['quality: 750871']
+m=4000,n=4000,poly=false sketchy 4 rc 0 wall_s 19.181245 ['quality: 787264']
+m=4000,n=4000,poly=false simple_rand 4 rc 0 wall_s 5.141397 ['quality: 762128']
+m=2000,n=2000,poly=true sketchy 1 rc 0 wall_s 8.39275 ['quality: 662649']
+m=2000,n=2000,poly=true simple_rand 1 rc 0 wall_s 4.000251 ['quality: 648696']
+m=2000,n=2000,poly=true sketchy 2 rc 0 wall_s 8.472136 ['quality: 662450']
+m=2000,n=2000,poly=true simple_rand 2 rc 0 wall_s 3.731746 ['quality: 656200']
+m=2000,n=2000,poly=true sketchy 3 rc 0 wall_s 8.16297 ['quality: 648296']
+m=2000,n=2000,poly=true simple_rand 3 rc 0 wall_s 3.751404 ['quality: 640653']
+m=2000,n=2000,poly=true sketchy 4 rc 0 wall_s 8.962121 ['quality: 662938']
+m=2000,n=2000,poly=true simple_rand 4 rc 0 wall_s 3.671905 ['quality: 655491']
+m=2000,n=3000,poly=true sketchy 1 rc 0 wall_s 8.802514 ['quality: 658287']
+m=2000,n=3000,poly=true simple_rand 1 rc 0 wall_s 3.661673 ['quality: 651240']
+m=2000,n=3000,poly=true sketchy 2 rc 0 wall_s 9.191584 ['quality: 654104']
+m=2000,n=3000,poly=true simple_rand 2 rc 0 wall_s 3.701331 ['quality: 645698']
+m=2000,n=3000,poly=true sketchy 3 rc 0 wall_s 8.682238 ['quality: 655224']
+m=2000,n=3000,poly=true simple_rand 3 rc 0 wall_s 3.771701 ['quality: 646263']
+m=2000,n=3000,poly=true sketchy 4 rc 0 wall_s 9.173108 ['quality: 650011']
+m=2000,n=3000,poly=true simple_rand 4 rc 0 wall_s 3.831268 ['quality: 647659']
+m=8000,n=8000,poly=true sketchy 1 rc 0 wall_s 80.242264 ['quality: 714582']
+m=8000,n=8000,poly=true simple_rand 1 rc 0 wall_s 15.471373 ['quality: 709624']
+m=8000,n=8000,poly=true sketchy 2 rc 0 wall_s 64.951596 ['quality: 714143']
+m=8000,n=8000,poly=true simple_rand 2 rc 0 wall_s 15.001278 ['quality: 714978']
+m=8000,n=8000,poly=true sketchy 3 rc 0 wall_s 73.571259 ['quality: 709414']
+m=8000,n=8000,poly=true simple_rand 3 rc 0 wall_s 14.92148 ['quality: 707771']
+m=8000,n=8000,poly=true sketchy 4 rc 0 wall_s 115.182132 ['quality: 711229']
+m=8000,n=8000,poly=true simple_rand 4 rc 0 wall_s 15.696741 ['quality: 703458']
+GRID_DONE
+__RC=0

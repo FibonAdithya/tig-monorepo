@@ -1,0 +1,747 @@
+diff -ru a/tig-algorithms/src/cur_decomposition/simple_rand/mod.rs c/tig-algorithms/src/cur_decomposition/simple_rand/mod.rs
+--- a/tig-algorithms/src/cur_decomposition/simple_rand/mod.rs	2026-12-03 14:59:08.898955295 +0000
++++ c/tig-algorithms/src/cur_decomposition/simple_rand/mod.rs	2026-12-03 15:16:50.568404256 +0000
+@@ -32,7 +32,7 @@
+     pool
+ }
+ 
+-pub fn solve_challenge(
++fn t8_solve_challenge_inner(
+     challenge: &Challenge,
+     save_solution: &dyn Fn(&Solution) -> Result<()>,
+     hyperparameters: &Option<Map<String, Value>>,
+@@ -52,13 +52,13 @@
+     for _ in 0..hp.num_trials.max(1) {
+         let c_idxs = uniform_sample_k(challenge.n as usize, challenge.target_k as usize, &mut rng);
+         let r_idxs = uniform_sample_k(challenge.m as usize, challenge.target_k as usize, &mut rng);
+-        let fnorm = match challenge.evaluate_fast_fnorm(
++        let fnorm = match t8timer::time("total_evaluate_fast_fnorm", &stream, || challenge.evaluate_fast_fnorm(
+             &c_idxs,
+             &r_idxs,
+             module.clone(),
+             stream.clone(),
+             prop,
+-        ) {
++        )) {
+             Ok(fnorm) => fnorm,
+             Err(_) => continue,
+         };
+@@ -71,3 +71,20 @@
+ 
+     Ok(())
+ }
++
++pub fn solve_challenge(
++    challenge: &Challenge,
++    save_solution: &dyn Fn(&Solution) -> Result<()>,
++    hyperparameters: &Option<Map<String, Value>>,
++    module: Arc<CudaModule>,
++    stream: Arc<CudaStream>,
++    prop: &cudaDeviceProp,
++) -> anyhow::Result<()> {
++    let t0 = std::time::Instant::now();
++    let st = stream.clone();
++    let r = t8timer::time("total_solve", &st, || {
++        t8_solve_challenge_inner(challenge, save_solution, hyperparameters, module, stream, prop)
++    });
++    t8timer::dump(t0.elapsed().as_secs_f64() * 1e3);
++    r
++}
+diff -ru a/tig-algorithms/src/cur_decomposition/sketchy/mod.rs c/tig-algorithms/src/cur_decomposition/sketchy/mod.rs
+--- a/tig-algorithms/src/cur_decomposition/sketchy/mod.rs	2026-12-03 14:59:08.890800685 +0000
++++ c/tig-algorithms/src/cur_decomposition/sketchy/mod.rs	2026-12-03 15:16:50.568168092 +0000
+@@ -71,14 +71,14 @@
+     let min_mn = m.min(n);
+     let mut lwork = 0i32;
+     unsafe {
+-        if cusolver_sys::cusolverDnSgeqrf_bufferSize(
++        if t8timer::time("cusolver", &stream, || cusolver_sys::cusolverDnSgeqrf_bufferSize(
+             cusolver.cu(),
+             m,
+             n,
+             d_mat.device_ptr_mut(stream).0 as *mut f32,
+             m,
+             &mut lwork,
+-        ) != cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS
++        )) != cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS
+         {
+             return Err(anyhow!("cusolverDnSgeqrf_bufferSize failed"));
+         }
+@@ -87,7 +87,7 @@
+     let mut d_info = stream.alloc_zeros::<i32>(1)?;
+     let mut d_tau = stream.alloc_zeros::<f32>(min_mn as usize)?;
+     unsafe {
+-        if cusolver_sys::cusolverDnSgeqrf(
++        if t8timer::time("cusolver", &stream, || cusolver_sys::cusolverDnSgeqrf(
+             cusolver.cu(),
+             m,
+             n,
+@@ -97,7 +97,7 @@
+             d_work.device_ptr_mut(stream).0 as *mut f32,
+             lwork,
+             d_info.device_ptr_mut(stream).0 as *mut i32,
+-        ) != cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS
++        )) != cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS
+         {
+             return Err(anyhow!("cusolverDnSgeqrf failed"));
+         }
+@@ -105,7 +105,7 @@
+     stream.synchronize()?;
+     let mut lwork_q = 0i32;
+     unsafe {
+-        if cusolver_sys::cusolverDnSorgqr_bufferSize(
++        if t8timer::time("cusolver", &stream, || cusolver_sys::cusolverDnSorgqr_bufferSize(
+             cusolver.cu(),
+             m,
+             n,
+@@ -114,14 +114,14 @@
+             m,
+             d_tau.device_ptr_mut(stream).0 as *const f32,
+             &mut lwork_q,
+-        ) != cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS
++        )) != cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS
+         {
+             return Err(anyhow!("cusolverDnSorgqr_bufferSize failed"));
+         }
+     }
+     let mut d_work_q = stream.alloc_zeros::<f32>((lwork_q as usize).max(1))?;
+     unsafe {
+-        if cusolver_sys::cusolverDnSorgqr(
++        if t8timer::time("cusolver", &stream, || cusolver_sys::cusolverDnSorgqr(
+             cusolver.cu(),
+             m,
+             n,
+@@ -132,7 +132,7 @@
+             d_work_q.device_ptr_mut(stream).0 as *mut f32,
+             lwork_q,
+             d_info.device_ptr_mut(stream).0 as *mut i32,
+-        ) != cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS
++        )) != cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS
+         {
+             return Err(anyhow!("cusolverDnSorgqr failed"));
+         }
+@@ -195,7 +195,7 @@
+         let beta = 0.0f32;
+         let mut d_at = stream.alloc_zeros::<f32>(m_sz * n_sz)?;
+         unsafe {
+-            cublas_sys::cublasSgeam(
++            t8timer::time("other_cublas", &stream, || cublas_sys::cublasSgeam(
+                 *cublas.handle(),
+                 cublasOperation_t::CUBLAS_OP_T,
+                 cublasOperation_t::CUBLAS_OP_T,
+@@ -210,7 +210,7 @@
+                 d_at.device_ptr_mut(stream).0 as *mut f32,
+                 n,
+             )
+-            .result()?;
++            .result())?;
+         }
+ 
+         // SVD of A^T (n×m, n >= m): returns (U_T: n×m, s: m, Vt_T: m×m).
+@@ -220,7 +220,7 @@
+         let mut d_u_a = stream.alloc_zeros::<f32>(m_sz * m_sz)?;
+         let mut d_vt_a = stream.alloc_zeros::<f32>(m_sz * n_sz)?;
+         unsafe {
+-            cublas_sys::cublasSgeam(
++            t8timer::time("other_cublas", &stream, || cublas_sys::cublasSgeam(
+                 *cublas.handle(),
+                 cublasOperation_t::CUBLAS_OP_T,
+                 cublasOperation_t::CUBLAS_OP_T,
+@@ -235,8 +235,8 @@
+                 d_u_a.device_ptr_mut(stream).0 as *mut f32,
+                 m,
+             )
+-            .result()?;
+-            cublas_sys::cublasSgeam(
++            .result())?;
++            t8timer::time("other_cublas", &stream, || cublas_sys::cublasSgeam(
+                 *cublas.handle(),
+                 cublasOperation_t::CUBLAS_OP_T,
+                 cublasOperation_t::CUBLAS_OP_T,
+@@ -251,7 +251,7 @@
+                 d_vt_a.device_ptr_mut(stream).0 as *mut f32,
+                 m,
+             )
+-            .result()?;
++            .result())?;
+         }
+ 
+         return Ok((d_u_a, s, d_vt_a));
+@@ -265,7 +265,7 @@
+     let mut d_info = stream.alloc_zeros::<i32>(1)?;
+     let mut lwork = 0i32;
+     unsafe {
+-        if cusolver_sys::cusolverDnSgesvd_bufferSize(cusolver.cu(), m, n, &mut lwork)
++        if t8timer::time("cusolver", &stream, || cusolver_sys::cusolverDnSgesvd_bufferSize(cusolver.cu(), m, n, &mut lwork))
+             != cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS
+         {
+             return Err(anyhow!("cusolverDnSgesvd_bufferSize failed"));
+@@ -275,7 +275,7 @@
+     let jobu = b'S' as i8;
+     let jobvt = b'S' as i8;
+     unsafe {
+-        if cusolver_sys::cusolverDnSgesvd(
++        if t8timer::time("cusolver", &stream, || cusolver_sys::cusolverDnSgesvd(
+             cusolver.cu(),
+             jobu,
+             jobvt,
+@@ -292,7 +292,7 @@
+             lwork,
+             std::ptr::null_mut(),
+             d_info.device_ptr_mut(stream).0 as *mut i32,
+-        ) != cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS
++        )) != cusolver_sys::cusolverStatus_t::CUSOLVER_STATUS_SUCCESS
+         {
+             return Err(anyhow!("cusolverDnSgesvd failed"));
+         }
+@@ -405,7 +405,7 @@
+     let d_inverse = stream.memcpy_stod(&square_inverse)?;
+     let mut d_coefficients = stream.alloc_zeros::<f32>(k * points)?;
+     unsafe {
+-        cublas.gemm(
++        t8timer::time("sgemm", &stream, || cublas.gemm(
+             GemmConfig {
+                 transa: cublasOperation_t::CUBLAS_OP_N,
+                 transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -421,7 +421,7 @@
+             &d_inverse,
+             d_embedding,
+             &mut d_coefficients,
+-        )?;
++        ))?;
+     }
+     stream.synchronize()?;
+     let mut coefficients = stream.memcpy_dtov(&d_coefficients)?;
+@@ -510,7 +510,7 @@
+ 
+     let mut d_omega = stream.alloc_zeros::<f32>(n_size * sketch_size)?;
+     unsafe {
+-        stream
++        t8timer::time("alg_kernel", &stream, || -> Result<_> { Ok(stream
+             .launch_builder(&gaussian)
+             .arg(&mut d_omega)
+             .arg(&(n * sketch))
+@@ -524,12 +524,12 @@
+                 ),
+                 block_dim: (MAX_THREADS, 1, 1),
+                 shared_mem_bytes: 0,
+-            })?;
++            })?) })?;
+     }
+ 
+     let mut d_q = stream.alloc_zeros::<f32>(m_size * sketch_size)?;
+     unsafe {
+-        cublas.gemm(
++        t8timer::time("sgemm", &stream, || cublas.gemm(
+             GemmConfig {
+                 transa: cublasOperation_t::CUBLAS_OP_N,
+                 transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -545,7 +545,7 @@
+             &challenge.d_a_mat,
+             &d_omega,
+             &mut d_q,
+-        )?;
++        ))?;
+     }
+     drop(d_omega);
+     gpu_qr(cusolver, stream, &mut d_q, m, sketch)?;
+@@ -553,7 +553,7 @@
+     for _ in 0..power_iters {
+         let mut d_z = stream.alloc_zeros::<f32>(n_size * sketch_size)?;
+         unsafe {
+-            cublas.gemm(
++            t8timer::time("sgemm", &stream, || cublas.gemm(
+                 GemmConfig {
+                     transa: cublasOperation_t::CUBLAS_OP_T,
+                     transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -569,13 +569,13 @@
+                 &challenge.d_a_mat,
+                 &d_q,
+                 &mut d_z,
+-            )?;
++            ))?;
+         }
+         gpu_qr(cusolver, stream, &mut d_z, n, sketch)?;
+ 
+         let mut d_next_q = stream.alloc_zeros::<f32>(m_size * sketch_size)?;
+         unsafe {
+-            cublas.gemm(
++            t8timer::time("sgemm", &stream, || cublas.gemm(
+                 GemmConfig {
+                     transa: cublasOperation_t::CUBLAS_OP_N,
+                     transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -591,7 +591,7 @@
+                 &challenge.d_a_mat,
+                 &d_z,
+                 &mut d_next_q,
+-            )?;
++            ))?;
+         }
+         gpu_qr(cusolver, stream, &mut d_next_q, m, sketch)?;
+         d_q = d_next_q;
+@@ -599,7 +599,7 @@
+ 
+     let mut d_projected = stream.alloc_zeros::<f32>(sketch_size * n_size)?;
+     unsafe {
+-        cublas.gemm(
++        t8timer::time("sgemm", &stream, || cublas.gemm(
+             GemmConfig {
+                 transa: cublasOperation_t::CUBLAS_OP_T,
+                 transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -615,7 +615,7 @@
+             &d_q,
+             &challenge.d_a_mat,
+             &mut d_projected,
+-        )?;
++        ))?;
+     }
+     let (d_projected_u, _, d_projected_vt) =
+         gpu_svd_thin(cusolver, stream, &mut d_projected, sketch, n)?;
+@@ -626,7 +626,7 @@
+     let mut d_right_embedding = stream.alloc_zeros::<f32>(k_size * n_size)?;
+     let extract_rows = module.load_function("extract_rows_kernel")?;
+     unsafe {
+-        stream
++        t8timer::time("challenge_kernel", &stream, || -> Result<_> { Ok(stream
+             .launch_builder(&extract_rows)
+             .arg(&d_projected_vt)
+             .arg(&mut d_right_embedding)
+@@ -642,12 +642,12 @@
+                 ),
+                 block_dim: (MAX_THREADS, 1, 1),
+                 shared_mem_bytes: 0,
+-            })?;
++            })?) })?;
+     }
+ 
+     let mut d_left_embedding = stream.alloc_zeros::<f32>(m_size * k_size)?;
+     unsafe {
+-        cublas.gemm(
++        t8timer::time("sgemm", &stream, || cublas.gemm(
+             GemmConfig {
+                 transa: cublasOperation_t::CUBLAS_OP_N,
+                 transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -663,14 +663,14 @@
+             &d_q,
+             &d_projected_u,
+             &mut d_left_embedding,
+-        )?;
++        ))?;
+     }
+ 
+     let mut d_left_transposed = stream.alloc_zeros::<f32>(k_size * m_size)?;
+     let alpha = 1.0f32;
+     let beta = 0.0f32;
+     unsafe {
+-        cublas_sys::cublasSgeam(
++        t8timer::time("other_cublas", &stream, || cublas_sys::cublasSgeam(
+             *cublas.handle(),
+             cublasOperation_t::CUBLAS_OP_T,
+             cublasOperation_t::CUBLAS_OP_T,
+@@ -685,7 +685,7 @@
+             d_left_transposed.device_ptr_mut(stream).0 as *mut f32,
+             k,
+         )
+-        .result()?;
++        .result())?;
+     }
+     stream.synchronize()?;
+ 
+@@ -716,7 +716,7 @@
+ 
+ // ─── Solver ──────────────────────────────────────────────────────────────────
+ 
+-pub fn solve_challenge(
++fn t8_solve_challenge_inner(
+     challenge: &Challenge,
+     save_solution: &dyn Fn(&Solution) -> Result<()>,
+     hyperparameters: &Option<Map<String, Value>>,
+@@ -780,7 +780,7 @@
+                 // S: n×s Gaussian sketch
+                 let mut d_s_mat = stream.alloc_zeros::<f32>(n_sz * s_sz)?;
+                 unsafe {
+-                    stream
++                    t8timer::time("alg_kernel", &stream, || -> Result<_> { Ok(stream
+                         .launch_builder(&gaussian_kernel)
+                         .arg(&mut d_s_mat)
+                         .arg(&(n * s))
+@@ -790,13 +790,13 @@
+                             grid_dim: ((n_sz * s_sz) as u32 / MAX_THREADS + 1, 1, 1),
+                             block_dim: (MAX_THREADS, 1, 1),
+                             shared_mem_bytes: 0,
+-                        })?;
++                        })?) })?;
+                 }
+ 
+                 // Y_c = A * S  (m×s)
+                 let mut d_y_c = stream.alloc_zeros::<f32>(m_sz * s_sz)?;
+                 unsafe {
+-                    cublas.gemm(
++                    t8timer::time("sgemm", &stream, || cublas.gemm(
+                         GemmConfig {
+                             transa: cublasOperation_t::CUBLAS_OP_N,
+                             transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -812,7 +812,7 @@
+                         &challenge.d_a_mat,
+                         &d_s_mat,
+                         &mut d_y_c,
+-                    )?;
++                    ))?;
+                 }
+                 drop(d_s_mat);
+ 
+@@ -823,7 +823,7 @@
+                 // Z_c = Q_c^T * A  (s×n)
+                 let mut d_z_c = stream.alloc_zeros::<f32>(s_sz * n_sz)?;
+                 unsafe {
+-                    cublas.gemm(
++                    t8timer::time("sgemm", &stream, || cublas.gemm(
+                         GemmConfig {
+                             transa: cublasOperation_t::CUBLAS_OP_T,
+                             transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -839,7 +839,7 @@
+                         &d_q_c,
+                         &challenge.d_a_mat,
+                         &mut d_z_c,
+-                    )?;
++                    ))?;
+                 }
+                 drop(d_q_c);
+ 
+@@ -854,7 +854,7 @@
+                 // T: m×s Gaussian sketch
+                 let mut d_t_mat = stream.alloc_zeros::<f32>(m_sz * s_sz)?;
+                 unsafe {
+-                    stream
++                    t8timer::time("alg_kernel", &stream, || -> Result<_> { Ok(stream
+                         .launch_builder(&gaussian_kernel)
+                         .arg(&mut d_t_mat)
+                         .arg(&(m * s))
+@@ -864,13 +864,13 @@
+                             grid_dim: ((m_sz * s_sz) as u32 / MAX_THREADS + 1, 1, 1),
+                             block_dim: (MAX_THREADS, 1, 1),
+                             shared_mem_bytes: 0,
+-                        })?;
++                        })?) })?;
+                 }
+ 
+                 // Y_r = A^T * T  (n×s)
+                 let mut d_y_r = stream.alloc_zeros::<f32>(n_sz * s_sz)?;
+                 unsafe {
+-                    cublas.gemm(
++                    t8timer::time("sgemm", &stream, || cublas.gemm(
+                         GemmConfig {
+                             transa: cublasOperation_t::CUBLAS_OP_T,
+                             transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -886,7 +886,7 @@
+                         &challenge.d_a_mat,
+                         &d_t_mat,
+                         &mut d_y_r,
+-                    )?;
++                    ))?;
+                 }
+                 drop(d_t_mat);
+ 
+@@ -900,7 +900,7 @@
+                 // Result: s×m.
+                 let mut d_z_r = stream.alloc_zeros::<f32>(s_sz * m_sz)?;
+                 unsafe {
+-                    cublas.gemm(
++                    t8timer::time("sgemm", &stream, || cublas.gemm(
+                         GemmConfig {
+                             transa: cublasOperation_t::CUBLAS_OP_T,
+                             transb: cublasOperation_t::CUBLAS_OP_T,
+@@ -916,7 +916,7 @@
+                         &d_q_r,
+                         &challenge.d_a_mat,
+                         &mut d_z_r,
+-                    )?;
++                    ))?;
+                 }
+                 drop(d_q_r);
+ 
+@@ -931,13 +931,13 @@
+ 
+         // Candidate quality is measured with the same canonical fast U
+         // that verification computes for every submitted index pair.
+-        let fnorm = match challenge.evaluate_fast_fnorm(
++        let fnorm = match t8timer::time("total_evaluate_fast_fnorm", &stream, || challenge.evaluate_fast_fnorm(
+             &c_i32,
+             &r_i32,
+             module.clone(),
+             stream.clone(),
+             prop,
+-        ) {
++        )) {
+             Ok(value) => value,
+             Err(_) => continue,
+         };
+@@ -955,3 +955,20 @@
+ }
+ 
+ // Important! Do not include any tests in this file, it will result in your submission being rejected
++
++pub fn solve_challenge(
++    challenge: &Challenge,
++    save_solution: &dyn Fn(&Solution) -> Result<()>,
++    hyperparameters: &Option<Map<String, Value>>,
++    module: Arc<CudaModule>,
++    stream: Arc<CudaStream>,
++    prop: &cudaDeviceProp,
++) -> anyhow::Result<()> {
++    let t0 = std::time::Instant::now();
++    let st = stream.clone();
++    let r = t8timer::time("total_solve", &st, || {
++        t8_solve_challenge_inner(challenge, save_solution, hyperparameters, module, stream, prop)
++    });
++    t8timer::dump(t0.elapsed().as_secs_f64() * 1e3);
++    r
++}
+diff -ru a/tig-challenges/src/cur_decomposition/mod.rs c/tig-challenges/src/cur_decomposition/mod.rs
+--- a/tig-challenges/src/cur_decomposition/mod.rs	2026-12-03 14:59:08.882307669 +0000
++++ c/tig-challenges/src/cur_decomposition/mod.rs	2026-12-03 15:16:50.566579634 +0000
+@@ -712,7 +712,7 @@
+         let extract_columns = module.load_function("extract_columns_kernel")?;
+         let extract_rows_transposed = module.load_function("extract_rows_transposed_kernel")?;
+         unsafe {
+-            stream
++            t8timer::time("challenge_kernel", &stream, || -> Result<_> { Ok(stream
+                 .launch_builder(&extract_columns)
+                 .arg(&self.d_a_mat)
+                 .arg(&mut d_qc)
+@@ -720,8 +720,8 @@
+                 .arg(&n)
+                 .arg(&k)
+                 .arg(&d_c_idxs)
+-                .launch(fast_u_launch_config(m_size * k_size)?)?;
+-            stream
++                .launch(fast_u_launch_config(m_size * k_size)?)?) })?;
++            t8timer::time("challenge_kernel", &stream, || -> Result<_> { Ok(stream
+                 .launch_builder(&extract_rows_transposed)
+                 .arg(&self.d_a_mat)
+                 .arg(&mut d_qr)
+@@ -729,20 +729,20 @@
+                 .arg(&n)
+                 .arg(&k)
+                 .arg(&d_r_idxs)
+-                .launch(fast_u_launch_config(n_size * k_size)?)?;
++                .launch(fast_u_launch_config(n_size * k_size)?)?) })?;
+         }
+ 
+         let cublas = CudaBlas::new(stream.clone())?;
+         let cusolver = DnHandle::new(stream.clone())?;
+-        let d_tc = thin_qr_with_r(&cusolver, module, stream, &mut d_qc, m, k)?;
+-        let d_tr = thin_qr_with_r(&cusolver, module, stream, &mut d_qr, n, k)?;
++        let d_tc = t8timer::time("cusolver_challenge_thin_qr", &stream, || thin_qr_with_r(&cusolver, module, stream, &mut d_qc, m, k))?;
++        let d_tr = t8timer::time("cusolver_challenge_thin_qr", &stream, || thin_qr_with_r(&cusolver, module, stream, &mut d_qr, n, k))?;
+         let mut d_u = stream.alloc_zeros::<f32>(k_size * k_size)?;
+ 
+         if n <= m {
+             // projected = Qc^T*A (k x n), then U numerator = projected*Qr.
+             let mut d_projected = stream.alloc_zeros::<f32>(k_size * n_size)?;
+             unsafe {
+-                cublas.gemm(
++                t8timer::time("sgemm_challenge", &stream, || cublas.gemm(
+                     GemmConfig {
+                         transa: cublasOperation_t::CUBLAS_OP_T,
+                         transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -758,8 +758,8 @@
+                     &d_qc,
+                     &self.d_a_mat,
+                     &mut d_projected,
+-                )?;
+-                cublas.gemm(
++                ))?;
++                t8timer::time("sgemm_challenge", &stream, || cublas.gemm(
+                     GemmConfig {
+                         transa: cublasOperation_t::CUBLAS_OP_N,
+                         transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -775,13 +775,13 @@
+                     &d_projected,
+                     &d_qr,
+                     &mut d_u,
+-                )?;
++                ))?;
+             }
+         } else {
+             // projected = A*Qr (m x k), then U numerator = Qc^T*projected.
+             let mut d_projected = stream.alloc_zeros::<f32>(m_size * k_size)?;
+             unsafe {
+-                cublas.gemm(
++                t8timer::time("sgemm_challenge", &stream, || cublas.gemm(
+                     GemmConfig {
+                         transa: cublasOperation_t::CUBLAS_OP_N,
+                         transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -797,8 +797,8 @@
+                     &self.d_a_mat,
+                     &d_qr,
+                     &mut d_projected,
+-                )?;
+-                cublas.gemm(
++                ))?;
++                t8timer::time("sgemm_challenge", &stream, || cublas.gemm(
+                     GemmConfig {
+                         transa: cublasOperation_t::CUBLAS_OP_T,
+                         transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -814,13 +814,13 @@
+                     &d_qc,
+                     &d_projected,
+                     &mut d_u,
+-                )?;
++                ))?;
+             }
+         }
+ 
+         let one = 1.0f32;
+         unsafe {
+-            cublas_sys::cublasStrsm_v2(
++            t8timer::time("other_cublas_challenge", &stream, || cublas_sys::cublasStrsm_v2(
+                 *cublas.handle(),
+                 cublasSideMode_t::CUBLAS_SIDE_LEFT,
+                 cublasFillMode_t::CUBLAS_FILL_MODE_UPPER,
+@@ -834,8 +834,8 @@
+                 d_u.device_ptr_mut(stream).0 as *mut f32,
+                 k,
+             )
+-            .result()?;
+-            cublas_sys::cublasStrsm_v2(
++            .result())?;
++            t8timer::time("other_cublas_challenge", &stream, || cublas_sys::cublasStrsm_v2(
+                 *cublas.handle(),
+                 cublasSideMode_t::CUBLAS_SIDE_RIGHT,
+                 cublasFillMode_t::CUBLAS_FILL_MODE_UPPER,
+@@ -849,20 +849,20 @@
+                 d_u.device_ptr_mut(stream).0 as *mut f32,
+                 k,
+             )
+-            .result()?;
++            .result())?;
+         }
+ 
+         // Validate the GPU result without copying the full k x k matrix back.
+         let mut u_norm = 0.0f32;
+         unsafe {
+-            cublas_sys::cublasSnrm2_v2(
++            t8timer::time("other_cublas_challenge", &stream, || cublas_sys::cublasSnrm2_v2(
+                 *cublas.handle(),
+                 (k * k) as c_int,
+                 d_u.device_ptr(stream).0 as *const f32,
+                 1,
+                 &mut u_norm,
+             )
+-            .result()?;
++            .result())?;
+         }
+         stream.synchronize()?;
+         if !u_norm.is_finite() {
+@@ -909,7 +909,7 @@
+         let extract_columns = module.load_function("extract_columns_kernel")?;
+         let extract_rows = module.load_function("extract_rows_kernel")?;
+         unsafe {
+-            stream
++            t8timer::time("challenge_kernel", &stream, || -> Result<_> { Ok(stream
+                 .launch_builder(&extract_columns)
+                 .arg(&self.d_a_mat)
+                 .arg(&mut d_c)
+@@ -917,8 +917,8 @@
+                 .arg(&n)
+                 .arg(&k)
+                 .arg(&d_c_idxs)
+-                .launch(fast_u_launch_config(c_size)?)?;
+-            stream
++                .launch(fast_u_launch_config(c_size)?)?) })?;
++            t8timer::time("challenge_kernel", &stream, || -> Result<_> { Ok(stream
+                 .launch_builder(&extract_rows)
+                 .arg(&self.d_a_mat)
+                 .arg(&mut d_r)
+@@ -926,12 +926,12 @@
+                 .arg(&n)
+                 .arg(&k)
+                 .arg(&d_r_idxs)
+-                .launch(fast_u_launch_config(r_size)?)?;
++                .launch(fast_u_launch_config(r_size)?)?) })?;
+         }
+ 
+         let cublas = CudaBlas::new(stream.clone())?;
+         unsafe {
+-            cublas.gemm(
++            t8timer::time("sgemm_challenge", &stream, || cublas.gemm(
+                 GemmConfig {
+                     transa: cublasOperation_t::CUBLAS_OP_N,
+                     transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -947,8 +947,8 @@
+                 &d_c,
+                 d_u,
+                 &mut d_cu,
+-            )?;
+-            cublas.gemm(
++            ))?;
++            t8timer::time("sgemm_challenge", &stream, || cublas.gemm(
+                 GemmConfig {
+                     transa: cublasOperation_t::CUBLAS_OP_N,
+                     transb: cublasOperation_t::CUBLAS_OP_N,
+@@ -964,7 +964,7 @@
+                 &d_cu,
+                 &d_r,
+                 &mut d_cur,
+-            )?;
++            ))?;
+         }
+ 
+         let element_count = (m * n) as c_int;
+@@ -973,7 +973,7 @@
+         let (cur_ptr, _cur_record) = d_cur.device_ptr_mut(stream);
+         let mut fnorm = 0.0f32;
+         unsafe {
+-            cublas_sys::cublasSaxpy_v2(
++            t8timer::time("other_cublas_challenge", &stream, || cublas_sys::cublasSaxpy_v2(
+                 *cublas.handle(),
+                 element_count,
+                 &minus_one,
+@@ -982,15 +982,15 @@
+                 cur_ptr as *mut f32,
+                 1,
+             )
+-            .result()?;
+-            cublas_sys::cublasSnrm2_v2(
++            .result())?;
++            t8timer::time("other_cublas_challenge", &stream, || cublas_sys::cublasSnrm2_v2(
+                 *cublas.handle(),
+                 element_count,
+                 cur_ptr as *const f32,
+                 1,
+                 &mut fnorm,
+             )
+-            .result()?;
++            .result())?;
+         }
+         stream.synchronize()?;
+         if !fnorm.is_finite() {
+@@ -1516,3 +1516,27 @@
+         }
+     }
+ }
++
++// T8 (uncommitted measurement patch): GPU time per call category, from CUDA events.
++pub mod t8timer {
++    use cudarc::driver::{sys::CUevent_flags, CudaStream};
++    use std::collections::BTreeMap;
++    use std::sync::Mutex;
++    pub static T: Mutex<BTreeMap<&'static str, (f64, u64)>> = Mutex::new(BTreeMap::new());
++    pub fn time<R, F: FnOnce() -> R>(cat: &'static str, stream: &CudaStream, f: F) -> R {
++        let s = stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT)).unwrap();
++        let r = f();
++        let e = stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT)).unwrap();
++        let ms = s.elapsed_ms(&e).unwrap() as f64;
++        let mut t = T.lock().unwrap();
++        let x = t.entry(cat).or_insert((0.0, 0));
++        x.0 += ms;
++        x.1 += 1;
++        r
++    }
++    pub fn dump(wall_ms: f64) {
++        let t = T.lock().unwrap();
++        let parts: Vec<String> = t.iter().map(|(k, v)| format!("\"{}\":[{:.4},{}]", k, v.0, v.1)).collect();
++        eprintln!("T8EV {{\"wall_ms\":{:.3},{}}}", wall_ms, parts.join(","));
++    }
++}

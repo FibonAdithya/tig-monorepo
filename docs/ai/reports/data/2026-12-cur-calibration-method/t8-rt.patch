@@ -1,0 +1,109 @@
+diff -ru a/tig-challenges/src/cur_decomposition/mod.rs b/tig-challenges/src/cur_decomposition/mod.rs
+--- a/tig-challenges/src/cur_decomposition/mod.rs	2026-12-03 14:59:08.882307669 +0000
++++ b/tig-challenges/src/cur_decomposition/mod.rs	2026-12-03 14:59:29.467529027 +0000
+@@ -543,6 +543,7 @@
+ 
+             for &index in indices {
+                 let md = &metadata[index];
++                eprintln!("T8META sub={} true_rank={} target_k={}", index, md.true_rank, md.target_k);
+                 let rank = md.true_rank;
+                 let rank_size = rank as usize;
+                 let d_left_indices = stream.memcpy_stod(&md.singular_indices)?;
+diff -ru a/tig-runtime/src/main.rs b/tig-runtime/src/main.rs
+--- a/tig-runtime/src/main.rs	2026-12-03 14:59:08.873876289 +0000
++++ b/tig-runtime/src/main.rs	2026-12-03 14:59:29.467204738 +0000
+@@ -397,6 +397,7 @@
+                     let parent_pid = std::process::id() as libc::pid_t;
+ 
+                     let mut resolved = Vec::with_capacity(caps.len());
++                    let t8_parent_t0 = std::time::Instant::now();
+                     for (i, &cap) in caps.iter().enumerate() {
+                         let record_path = scratch.path().join(format!("sub{}.json", i));
+                         let args = sub_instances::child_args(&sub_instances::ChildSpec {
+@@ -433,7 +434,9 @@
+                             });
+                         }
+                         // stdout and stderr are inherited.
++                        let t8_child_t0 = std::time::Instant::now();
+                         let status = cmd.status()?;
++                        eprintln!("T8PARENT sub={} child_wall_us={}", i, t8_child_t0.elapsed().as_micros());
+                         let exit = match status.code() {
+                             Some(code) => ChildExit::Code(code),
+                             None => ChildExit::Signal,
+@@ -488,6 +491,7 @@
+                         cpu_arch: CPUArchitecture::ARM64,
+                     };
+                     fs::write(&output_file, jsonify(&output_data))?;
++                    eprintln!("T8PARENT loop_us={}", t8_parent_t0.elapsed().as_micros());
+                     drop(scratch);
+                     Ok(())
+                 }
+@@ -530,6 +534,7 @@
+                         return Err(anyhow!("No CUDA devices found"));
+                     }
+                     let gpu_device = gpu_device.unwrap_or((nonce % num_gpus as u64) as usize);
++                    let t8_ctx_t0 = std::time::Instant::now();
+                     let ptx = Ptx::from_src(modified_ptx);
+                     let ctx = CudaContext::new(gpu_device)?;
+                     ctx.set_blocking_synchronize()?;
+@@ -540,6 +545,8 @@
+                     let stream = ctx.fuel_check_stream();
+                     let prop = get_device_prop(gpu_device as i32)?;
+ 
++                    let t8_ctx_us = t8_ctx_t0.elapsed().as_micros();
++                    let t8_gen_t0 = std::time::Instant::now();
+                     let mut challenges = $c::Challenge::generate_sub_instances(
+                         &seed,
+                         &track,
+@@ -570,6 +577,8 @@
+                         __cudarc_fuel_used.store(0, std::sync::atomic::Ordering::Relaxed);
+                     }
+ 
++                    let t8_gen_us = t8_gen_t0.elapsed().as_micros();
++                    let t8_split = std::cell::Cell::new((0u64, 0u64, 0u64));
+                     let initialize_kernel = module.load_function("initialize_kernel")?;
+                     let cfg = LaunchConfig {
+                         grid_dim: (1, 1, 1),
+@@ -614,6 +623,7 @@
+                             std::ptr::read_volatile(fuel_remaining_ptr as *const u64)
+                         });
+                         let consumed = gpu_fuel_consumed.saturating_add(cpu_fuel_consumed);
++                        t8_split.set((cpu_fuel_consumed, gpu_fuel_consumed, pending_fuel));
+ 
+                         let gpu_runtime_signature = gen_stream.memcpy_dtov(&signature)?[0];
+                         let cpu_runtime_signature = unsafe {
+@@ -651,6 +661,7 @@
+                         Ok(())
+                     };
+ 
++                    let t8_solve_t0 = std::time::Instant::now();
+                     let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                         solve_challenge_fn(
+                             &challenge,
+@@ -667,7 +678,14 @@
+                         Err(_) => eprintln!("Algorithm panicked (sub-instance {})", sub_index),
+                     }
+ 
++                    let t8_solve_us = t8_solve_t0.elapsed().as_micros();
++                    // pending cuBLAS fuel left in the algorithm library's own cudarc counter
++                    let t8_so_pending = unsafe {
++                        std::ptr::read_volatile(*library.get::<*mut u64>(b"__cudarc_fuel_used")? as *const u64)
++                    };
++                    let t8_final_t0 = std::time::Instant::now();
+                     let (consumed, runtime_signature, errorstat) = finalize()?;
++                    let (t8_cpu, t8_gpu, t8_rt_pending) = t8_split.get();
+                     let fuel_consumed = if errorstat != 0 {
+                         cap.saturating_add(1)
+                     } else {
+@@ -686,6 +704,11 @@
+                             complete: true,
+                         },
+                     )?;
++                    eprintln!(
++                        "T8CHILD sub={} ctx_us={} gen_us={} solve_us={} final_us={} cpu_fuel={} gpu_fuel={} rt_pending_raw={} so_pending_raw={} errorstat={} consumed={} target_k={}",
++                        sub_index, t8_ctx_us, t8_gen_us, t8_solve_us, t8_final_t0.elapsed().as_micros(),
++                        t8_cpu, t8_gpu, t8_rt_pending, t8_so_pending, errorstat, consumed, challenge.target_k
++                    );
+                     Ok(())
+                 }
+             }

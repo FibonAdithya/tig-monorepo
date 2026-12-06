@@ -1,0 +1,18 @@
+{
+ "head": "83360d71",
+ "box": "tig-gpu (EC2 g4dn.2xlarge, Tesla T4 16 GB)",
+ "image": "ghcr.io/tig-foundation/tig-monorepo/hypergraph/dev:0.0.8 with CHALLENGE=cur_decomposition",
+ "date": "2026-12-03",
+ "fuel": "1000000000000000",
+ "budget_proposal": 10000000000000.0,
+ "det_check": "sha256 1df6a9fc\u2026 for both",
+ "nonce_desc": "0-24",
+ "ev_nonces": "0, 1, 2",
+ "sha": {
+  "sketchy.so": "a6bcc00638675eb59358a81b4ecdfc9384a21a818de25bc4f1e3167c2edf3a27",
+  "simple_rand.so": "7a6801bbe5a21cf6e6bca55af5973c9d519b64917f93e68fccca195e02ba19b4",
+  "rt_clean": "4df0f2830bc6e9382aec6b4143212d551a1ed1d9e76f5c21c17d4e5d0edda509",
+  "rt_patch": "89b20c7e046ab9ab85a607656b989893277d136e09ce434adaf05d2ba7de4c5c",
+  "ev_patch": "a3726d2b87fe70ce6a0a4e7e88995c077560c3a46e94a0178d86efae72fb54f7"
+ }
+}
