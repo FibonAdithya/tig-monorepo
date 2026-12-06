@@ -111,14 +111,26 @@ def fresh_dir(tag):
     return d
 
 
-def run_rt(alg, nonce, fuel, hp, tag, timeout=900, out=None):
+def scratch_env(tag):
+    """(dir, env): a fresh per-case TMPDIR, so the scratch-dir check sees only this case's runtime."""
+    d = fresh_dir(tag + "-tmp")
+    return d, dict(os.environ, TMPDIR=d)
+
+
+def need_no_scratch_left(tmpdir, nonces):
+    left = sorted(e for e in os.listdir(tmpdir)
+                  if any(e.startswith("tig-runtime-%d-" % n) for n in nonces))
+    need(not left, "scratch dirs left in %s after the runtime exited: %s" % (tmpdir, left))
+
+
+def run_rt(alg, nonce, fuel, hp, tag, timeout=900, out=None, env=None):
     r = Run()
     r.out = out or fresh_dir(tag)
     r.cmd = runtime_cmd(alg, nonce, fuel, r.out, hp)
     r.alg, r.nonce = alg, nonce
     t0 = time.time()
     try:
-        p = subprocess.run(r.cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(r.cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         raise AssertionError("runtime still running after %d s (limit never fired?): %s" % (timeout, tag))
     r.wall = time.time() - t0
@@ -313,11 +325,14 @@ def case_fuel_below_n(S, st):
 
 
 def case_abort_fails_nonce(S, st):
-    r = run_rt("runtime_probe", S.nonce, DEFAULT_FUEL, {"mode": "abort", "target_k": S.kj}, "abort")
+    tmpdir, env = scratch_env("abort")
+    r = run_rt("runtime_probe", S.nonce, DEFAULT_FUEL, {"mode": "abort", "target_k": S.kj}, "abort",
+               env=env)
     need(r.rc == 84, "exit %d, want 84; stderr tail: %s" % (r.rc, r.stderr[-300:]))
     need(not os.path.exists(r.json_path), "%s exists after a signal-killed child" % r.json_path)
     left = os.listdir(r.out)
     need(not left, "output dir not empty: %s" % left)
+    need_no_scratch_left(tmpdir, [S.nonce])
 
 
 def scan_children():
@@ -372,11 +387,13 @@ def case_parent_killed_kills_child(S, st):
 
 def case_concurrent_nonces_same_output(S, st):
     out = fresh_dir("concurrent")
+    tmpdir, env = scratch_env("concurrent")
     n0, n1 = S.nonce, S.nonce + 1
     procs = []
     for n in (n0, n1):
         cmd = runtime_cmd("simple_rand", n, BIG_FUEL, out, None)
-        procs.append((n, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)))
+        procs.append((n, subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                          env=env)))
     res = {}
     for n, p in procs:
         o, e = p.communicate(timeout=900)
@@ -386,6 +403,7 @@ def case_concurrent_nonces_same_output(S, st):
     files = sorted(os.listdir(out))
     want = sorted(["%d.json" % n0, "%d.json" % n1])
     need(files == want, "output folder holds %s, want %s" % (files, want))
+    need_no_scratch_left(tmpdir, [n0, n1])
     for n in (n0, n1):
         r = Run()
         r.alg, r.nonce, r.out = "simple_rand", n, out
