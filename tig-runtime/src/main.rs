@@ -379,6 +379,14 @@ pub fn compute_solution(
                     use sub_instances::{ChildExit, EXIT_OUT_OF_FUEL, EXIT_OUT_OF_MEMORY};
 
                     let weights = $c::Challenge::sub_instance_fuel_weights(&seed, &track)?;
+                    // The verifier expects NUM_SUB_INSTANCES solutions.
+                    anyhow::ensure!(
+                        weights.len() == $c::NUM_SUB_INSTANCES,
+                        "{} returned {} sub-instance weights, expected NUM_SUB_INSTANCES = {}",
+                        stringify!($c),
+                        weights.len(),
+                        $c::NUM_SUB_INSTANCES
+                    );
                     let caps = sub_instances::split_fuel(max_fuel, &weights)?;
 
                     // device_count only: the parent holds no GPU memory while children run.
@@ -399,6 +407,8 @@ pub fn compute_solution(
                     let mut resolved = Vec::with_capacity(caps.len());
                     for (i, &cap) in caps.iter().enumerate() {
                         let record_path = scratch.path().join(format!("sub{}.json", i));
+                        // An earlier child knows the scratch path and could plant this file.
+                        sub_instances::clear_record(&record_path)?;
                         let args = sub_instances::child_args(&sub_instances::ChildSpec {
                             settings: &settings_json,
                             rand_hash: &rand_hash,
@@ -475,7 +485,9 @@ pub fn compute_solution(
                         }
                     }
 
-                    let (solution, fuel_consumed, runtime_signature) =
+                    // Each record's solution must parse as one Solution (exit 84 otherwise).
+                    let solution = sub_instances::solutions_json::<$c::Solution>(&resolved)?;
+                    let (fuel_consumed, runtime_signature) =
                         sub_instances::combine(&seed, &caps, &resolved);
                     let output_data = OutputData {
                         nonce,
@@ -610,7 +622,8 @@ pub fn compute_solution(
 
                         let gpu_fuel_consumed =
                             gen_stream.memcpy_dtov(&fuel_usage)?[0] / gpu_fuel_scale;
-                        let cpu_fuel_consumed = cap.saturating_sub(unsafe {
+                        // Overdrawn (negative) counter counts as cap + 1, as in the single path.
+                        let cpu_fuel_consumed = sub_instances::cpu_fuel_consumed(cap, unsafe {
                             std::ptr::read_volatile(fuel_remaining_ptr as *const u64)
                         });
                         let consumed = gpu_fuel_consumed.saturating_add(cpu_fuel_consumed);

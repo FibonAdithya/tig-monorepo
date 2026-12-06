@@ -1,5 +1,5 @@
 use anyhow::{anyhow, bail, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs,
@@ -119,39 +119,87 @@ pub fn resolve_sub_instance(
     }
 }
 
-/// Returns (solution JSON array, fuel, signature).
-pub fn combine(
-    seed: &[u8; 32],
-    caps: &[u64],
-    resolved: &[SubInstanceRecord],
-) -> (String, u64, u64) {
+/// Returns (fuel, signature).
+pub fn combine(seed: &[u8; 32], caps: &[u64], resolved: &[SubInstanceRecord]) -> (u64, u64) {
     debug_assert_eq!(caps.len(), resolved.len());
-    let solutions: Vec<&str> = resolved.iter().map(|r| r.solution.as_str()).collect();
-    let solution = format!("[{}]", solutions.join(","));
     let fuel = resolved.iter().zip(caps).fold(0u64, |acc, (r, &cap)| {
         acc.saturating_add(r.fuel_consumed.min(cap.saturating_add(1)))
     });
     let signature = resolved
         .iter()
         .fold(be_u64(seed, 0), |acc, r| acc ^ r.runtime_signature);
-    (solution, fuel, signature)
+    (fuel, signature)
 }
 
-/// Per-nonce scratch folder for the children's record files. Created empty (any leftover from
-/// an earlier process with the same pid is removed first) and removed on drop, so it goes away
-/// on success, on `Err` and on a panic that unwinds.
+/// The combined solution: each record's `solution` parsed as one `S`, re-serialized as a JSON
+/// array of `S` (spec 5.3). A record whose solution is not exactly one `S` (for example several
+/// comma-separated elements) is an error.
+pub fn solutions_json<S: DeserializeOwned + Serialize>(
+    records: &[SubInstanceRecord],
+) -> Result<String> {
+    let solutions = records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            serde_json::from_str::<S>(&r.solution)
+                .with_context(|| format!("sub-instance {} record holds an invalid solution", i))
+        })
+        .collect::<Result<Vec<S>>>()?;
+    Ok(serde_json::to_string(&solutions)?)
+}
+
+/// CPU fuel a child consumed. The fuel pass subtracts from the counter, which starts at `cap`,
+/// and exits 87 once it is negative as i64. Other threads still run during that exit, and then
+/// read a counter above `cap` as u64: that is an overrun, counted as `cap + 1`.
+pub fn cpu_fuel_consumed(cap: u64, remaining: u64) -> u64 {
+    if remaining > cap {
+        cap.saturating_add(1)
+    } else {
+        cap - remaining
+    }
+}
+
+/// Removes a record file before its child is spawned, so a file planted by an earlier child is
+/// never read. A missing file is fine; any other error fails the nonce.
+pub fn clear_record(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove stale record {}", path.display())),
+    }
+}
+
+const SCRATCH_DIR_ATTEMPTS: u32 = 1000;
+
+/// Per-nonce scratch folder for the children's record files. Always a new directory (mode
+/// 0o700, never an existing path or symlink) and removed on drop, so it goes away on success,
+/// on `Err` and on a panic that unwinds.
 pub struct ScratchDir {
     path: PathBuf,
 }
 
 impl ScratchDir {
-    /// `<temp_dir>/tig-runtime-<nonce>-<pid>`
+    /// `<temp_dir>/tig-runtime-<nonce>-<pid>-<n>`, the first `n` from 0 whose path does not
+    /// exist yet.
     pub fn create(nonce: u64) -> Result<Self> {
-        let path =
-            std::env::temp_dir().join(format!("tig-runtime-{}-{}", nonce, std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).with_context(|| format!("create {}", path.display()))?;
-        Ok(Self { path })
+        use std::os::unix::fs::DirBuilderExt;
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for n in 0..SCRATCH_DIR_ATTEMPTS {
+            let path = base.join(format!("tig-runtime-{}-{}-{}", nonce, pid, n));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
+            }
+        }
+        bail!(
+            "no free scratch directory name tig-runtime-{}-{}-<n> in {} after {} attempts",
+            nonce,
+            pid,
+            base.display(),
+            SCRATCH_DIR_ATTEMPTS
+        )
     }
 
     pub fn path(&self) -> &Path {
@@ -340,16 +388,56 @@ mod tests {
             runtime_signature: 0x22,
             complete: true,
         };
-        let (sol, fuel, sig) = combine(&seed, &[100, 100], &[a, b]);
-        assert_eq!(sol, serde_json::to_string(&vec!["x", "y"]).unwrap());
+        assert_eq!(
+            solutions_json::<String>(&[a.clone(), b.clone()]).unwrap(),
+            serde_json::to_string(&vec!["x", "y"]).unwrap()
+        );
+        let (fuel, sig) = combine(&seed, &[100, 100], &[a, b]);
         assert_eq!(fuel, 50 + 101);
         assert_eq!(sig, u64::from_be_bytes(seed[0..8].try_into().unwrap()) ^ 0x11 ^ 0x22);
-        let (_, f, _) = combine(
+        let (f, _) = combine(
             &seed,
             &[u64::MAX, 1],
             &[rec_with_fuel(u64::MAX), rec_with_fuel(5)],
         );
         assert_eq!(f, u64::MAX);
+    }
+    fn rec_with_solution(solution: &str) -> SubInstanceRecord {
+        SubInstanceRecord { solution: solution.to_string(), ..rec(true) }
+    }
+    #[test]
+    fn solutions_json_parses_and_reserializes_each_record() {
+        let ok = [rec_with_solution("1"), rec_with_solution("2")];
+        assert_eq!(solutions_json::<u32>(&ok).unwrap(), "[1,2]");
+        // A planted extra element must not become a second array entry.
+        let planted = [rec_with_solution("1,2"), rec_with_solution("3")];
+        assert!(solutions_json::<u32>(&planted).is_err());
+        assert!(solutions_json::<u32>(&[rec_with_solution("x")]).is_err());
+    }
+    #[test]
+    fn cpu_fuel_consumed_counts_overdraw_as_overrun() {
+        let cap = 1_000u64;
+        assert_eq!(cpu_fuel_consumed(cap, cap), 0);
+        assert_eq!(cpu_fuel_consumed(cap, 0), cap);
+        assert_eq!(cpu_fuel_consumed(cap, cap - 7), 7);
+        // Counter went negative (fuel pass exits 87; other threads may still save).
+        let overdrawn = cpu_fuel_consumed(cap, (-5i64) as u64);
+        assert_eq!(overdrawn, cap + 1);
+        assert!(overdrawn > cap);
+        // No false overrun at the top of the range.
+        assert_eq!(cpu_fuel_consumed(u64::MAX, u64::MAX), 0);
+    }
+    #[test]
+    fn clear_record_removes_existing_and_accepts_missing() {
+        let dir = std::env::temp_dir().join(format!("sub_clear_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sub3.json");
+        fs::write(&path, b"planted").unwrap();
+        clear_record(&path).unwrap();
+        assert!(!path.exists());
+        clear_record(&path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
     #[test]
     fn record_roundtrip_and_corrupt_detection() {
@@ -372,18 +460,61 @@ mod tests {
         assert!(read_record(&path).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
+    fn scratch_name(nonce: u64, n: u32) -> PathBuf {
+        std::env::temp_dir().join(format!("tig-runtime-{}-{}-{}", nonce, std::process::id(), n))
+    }
     #[test]
-    fn scratch_dir_starts_empty_and_is_removed_on_drop() {
+    fn scratch_dir_never_reuses_an_existing_path() {
         let nonce = 0xF00D_u64;
-        let expected =
-            std::env::temp_dir().join(format!("tig-runtime-{}-{}", nonce, std::process::id()));
-        fs::create_dir_all(&expected).unwrap();
-        fs::write(expected.join("sub0.json"), b"stale").unwrap();
+        let existing = scratch_name(nonce, 0);
+        let _ = fs::remove_dir_all(&existing);
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("sub0.json"), b"stale").unwrap();
         let dir = ScratchDir::create(nonce).unwrap();
-        assert_eq!(dir.path(), expected.as_path());
+        assert_ne!(dir.path(), existing.as_path());
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(fs::read(existing.join("sub0.json")).unwrap(), b"stale");
+        let created = dir.path().to_path_buf();
         drop(dir);
-        assert!(!expected.exists());
+        assert!(!created.exists());
+        assert_eq!(fs::read(existing.join("sub0.json")).unwrap(), b"stale");
+        fs::remove_dir_all(&existing).unwrap();
+    }
+    #[test]
+    fn scratch_dir_does_not_follow_a_planted_symlink() {
+        let nonce = 0xBEEF_u64;
+        let target = std::env::temp_dir().join(format!("sub_symlink_target_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&target);
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep.json"), b"keep").unwrap();
+        let link = scratch_name(nonce, 0);
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let dir = ScratchDir::create(nonce).unwrap();
+        assert_eq!(dir.path(), scratch_name(nonce, 1).as_path());
+        drop(dir);
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+        assert_eq!(fs::read(target.join("keep.json")).unwrap(), b"keep");
+        fs::remove_file(&link).unwrap();
+        fs::remove_dir_all(&target).unwrap();
+    }
+    #[test]
+    fn scratch_dirs_are_distinct_private_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = 0xCAFE_u64;
+        let a = ScratchDir::create(nonce).unwrap();
+        let b = ScratchDir::create(nonce).unwrap();
+        assert_ne!(a.path(), b.path());
+        for d in [&a, &b] {
+            let mode = fs::metadata(d.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", d.path().display());
+        }
+        let (pa, pb) = (a.path().to_path_buf(), b.path().to_path_buf());
+        drop(a);
+        drop(b);
+        assert!(!pa.exists());
+        assert!(!pb.exists());
     }
     #[test]
     fn child_args_carry_gpu_and_flags() {
