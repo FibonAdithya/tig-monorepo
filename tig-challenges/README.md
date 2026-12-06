@@ -16,10 +16,11 @@ Each challenge defines a problem instance generator, solution format, and verifi
 | c006 | neuralnet_optimizer | Neural Network Optimizer | Yes (cublas/cudnn) | [README](./src/neuralnet_optimizer/README.md) |
 | c007 | job_scheduling | Flexible Job Shop Scheduling | No | [README](./src/job_scheduling/README.md) |
 | c008 | energy_arbitrage | Energy Market Arbitrage | No | [README](./src/energy_arbitrage/README.md) |
+| c009 | cur_decomposition | CUR Matrix Decomposition | Yes (cublas/cusolver) | [README](./src/cur_decomposition/README.md) |
 
 ## Cargo Features
 
-Each challenge is a Cargo feature (e.g. `--features c003` for knapsack). CUDA-enabled challenges (`c004`, `c005`, `c006`) pull in the `cudarc` dependency.
+Each challenge is a Cargo feature (e.g. `--features c003` for knapsack). CUDA-enabled challenges (`c004`, `c005`, `c006`, `c009`) pull in the `cudarc` dependency.
 
 ## License
 

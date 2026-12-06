@@ -283,6 +283,11 @@ A `challenges.c009` entry for `config/test.json`:
   `"n=3000,m=2000,poly=false"`; parsing accepts any key order, but use the serialized order in config
   so string comparisons match. These are the
   five tracks from the deleted `TRACKS` constant.
+
+  > **Correction (2026-12-06):** the example above is wrong. `impl_kv_string_serde!` sorts keys
+  > when it serializes, so `Track` serializes as `"m=2000,n=3000,poly=false"` (sorted keys), not
+  > `"n=3000,m=2000,poly=false"`, whatever the declaration order. Use the sorted form in config.
+  > The original text is kept above for the record.
 - `num_nonces_per_bundle`, `min_active_quality` and `max_fuel_budget` come from the calibration in
   section 7.
 
